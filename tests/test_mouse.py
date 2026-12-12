@@ -51,11 +51,44 @@ class MouseTest(GameFixture, unittest.TestCase):
         self.assertEqual(result.stdout.count("Alt+Tab"), 2)
         self.assertIn("PASS", result.stdout)
 
+    def test_terminal_countdown_restarts_each_round_and_stays_out_of_logs(self):
+        result = self.run_test("terminal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for number in (1, 2):
+            lines = [line for line in result.stdout.splitlines() if line.startswith(f"Round {number}: ")]
+            self.assertEqual(len(lines), 90)
+            self.assertIn("01:30", lines[0])
+            self.assertIn("01:29", lines[1])
+            self.assertIn("00:01", lines[-1])
+            self.assertIn("Keep playing", lines[-1])
+            self.assertIn("do not quit", lines[-1])
+        self.assertNotIn("01:29", self.run_test().stdout)
+
     def test_snap_exit_one_precedes_owned_game_by_four_seconds(self):
         self.snap()
         result = self.run_test("delayed")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.count("launch:"), 2)
+
+    def test_ready_instructions_and_critical_notification_once_per_live_check(self):
+        result = self.run_test()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        output = result.stdout
+        self.assertEqual(output.count("Keep playing; do not quit"), 2)
+        self.assertEqual(output.count("notify-send"), 2)
+        for number in (1, 2):
+            message = f"Round {number} READY: Wayland verified. Alt+F4 after testing; type {number} only at the prompt."
+            self.assertEqual(output.count(message), 2)
+            self.assertIn(f"at 90: notify-send -u critical CS2 {message}", output)
+            self.assertLess(output.index(message), output.index(f"Type {number} or yes"))
+
+    def test_missing_notifier_or_desktop_does_not_block_confirmation(self):
+        for scenario in ("missing_notify", "no_desktop"):
+            with self.subTest(scenario=scenario):
+                result = self.run_test(scenario)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(result.stdout.count("READY"), 2)
+                self.assertIn("PASS", result.stdout)
 
     def test_unknown_client_does_not_launch_native_by_default(self):
         self.native.unlink()
@@ -182,9 +215,16 @@ class MouseTest(GameFixture, unittest.TestCase):
                     proc.kill()
 
     def test_early_exit_or_failed_live_check_never_prompts(self):
-        self.assertNotIn("Alt+Tab", self.failed("early"))
+        early = self.failed("early")
+        self.assertIn("exited after 82 seconds", early)
         self.write("sockets", "")
-        self.assertNotIn("Alt+Tab", self.failed())
+        failed = self.failed()
+        self.assertIn("Live Wayland verification failed", failed)
+        for output in (early, failed):
+            self.assertNotIn("Alt+Tab", output)
+            self.assertNotIn("READY", output)
+            self.assertNotIn("90 seconds reached", output)
+            self.assertNotIn("notify-send", output)
 
     def test_unrelated_offline_session_never_signalled(self):
         self.snap()
@@ -206,6 +246,7 @@ class MouseTest(GameFixture, unittest.TestCase):
 FIXTURES = """
 import signal, termios, select, time
 scenario = os.environ["SCENARIO"]
+sys.stderr.isatty = lambda: scenario == "terminal"
 active = Path("active")
 clock = 0
 requests = 0
@@ -249,7 +290,7 @@ def poll(read, write, error, timeout):
         Path("proc/meminfo").write_text(f"MemAvailable: {ram} kB\\nSwapTotal: {swap} kB\\nSwapFree: 0 kB\\n")
     if clock == 93 and scenario == "changed" and requests == 2:
         manifest.write_text('"StateFlags" "4" "buildid" "2"')
-    if clock >= (89 if scenario == "early" else 115 if scenario == "shader" else 95):
+    if clock >= (82 if scenario == "early" else 115 if scenario == "shader" else 95):
         active.unlink(missing_ok=True)
         if scenario in ("log_crash", "log_exit"):
             console.parent.mkdir(exist_ok=True)
@@ -314,6 +355,15 @@ real_popen = subprocess.Popen
 def popen(args, **kw):
     if args[0] in ("pgrep", "ss"):
         return real_popen(args, **kw)
+    if args[0] == "notify-send":
+        assert not kw.get("shell")
+        assert all(kw.get(key) == subprocess.DEVNULL for key in ("stdin", "stdout", "stderr"))
+        if scenario == "missing_notify":
+            raise FileNotFoundError
+        if scenario == "no_desktop":
+            return subprocess.CompletedProcess(args, 1)
+        print(f"at {clock}:", *args)
+        return object()
     process = run(args, **kw)
     process.poll = lambda: (2 if scenario == "wrapper_failure" and clock >= 95 else
                             None if scenario in ("wrapper", "wrapper_game") else process.returncode)
