@@ -33,7 +33,10 @@ Temporary libraries and a stub user service manager, no live Steam or game.
 - [x] `bash -n fix-cs2-wayland` and `python3 -B -m unittest discover -s tests`
   passed (45 tests before merge, 51 after). `--version` and `--help`
   identify v1.2.0-rc.1. The merged [launch fixtures](../tests/test_mouse.py)
-  cover Steam Snap exit 1 during handoff; live confirmation is pending.
+  cover Steam Snap exit 1 during handoff. The [pre-review run](sniper-comparison.md)
+  verified that handoff, but did not complete the confirmation pair.
+  [CI for `56fdf2c`](https://github.com/git-on-with-it/fix-cs2-wayland-linux/actions/runs/49013994897)
+  passed; this is not final-candidate evidence.
 - [x] [Setup fixtures](../tests/test_apply.py): a simulated launcher reset
   survived default setup; existing options and VDF modification time stayed
   intact. An active repair blocked writes.
