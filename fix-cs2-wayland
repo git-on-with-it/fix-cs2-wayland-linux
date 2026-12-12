@@ -18,6 +18,7 @@
 #   fix-cs2-wayland              Apply the fix (skips safely if not on Wayland)
 #   fix-cs2-wayland --status     Show detected paths and current state
 #   fix-cs2-wayland --verify     Verify live CS2 Wayland evidence (pgrep, ss)
+#   fix-cs2-wayland --report     Print sanitized Markdown to stdout (no upload)
 #   fix-cs2-wayland --revert     Restore backups, remove service and symlink
 #   fix-cs2-wayland --force      Apply even when no Wayland session is detected
 #   fix-cs2-wayland --version    Print script version
@@ -31,9 +32,9 @@ ACTION=""
 FORCE=0
 for arg in "$@"; do
     case "$arg" in
-        --apply|--status|--verify|--revert)
+        --apply|--status|--verify|--report|--revert)
             if [ -n "$ACTION" ] && [ "$ACTION" != "${arg#--}" ]; then
-                echo "Conflicting actions: choose one of --apply, --status, --verify or --revert." >&2
+                echo "Conflicting actions: choose one of --apply, --status, --verify, --report or --revert." >&2
                 exit 1
             fi
             ACTION="${arg#--}" ;;
@@ -246,12 +247,35 @@ def mapped_sdl(proc, game):
 
 
 # These fields contain only fixed labels, a numeric build, a digest and a boolean.
-REPORT_FIELDS = ("build", "driver", "compositor", "sdl", "sha256", "verified")
+REPORT_FIELDS = ("build", "driver", "compositor", "sdl", "sha256", "verified", "packaging")
+
+
+def steam_packaging(root):
+    home = Path.home()
+    if root == home / "snap/steam/common/.local/share/Steam":
+        return "Snap"
+    if root == home / ".var/app/com.valvesoftware.Steam/.local/share/Steam":
+        return "Flatpak"
+    if root in (home / ".local/share/Steam", home / ".steam/steam", home / ".steam/root"):
+        return "native"
+    return "unknown"
+
+
+def gpu_ids():
+    devices = set()
+    for card in Path("/sys/class/drm").glob("card[0-9]*/device"):
+        try:
+            ids = [(card / key).read_text().strip() for key in ("vendor", "device")]
+        except (OSError, UnicodeError):
+            continue
+        if all(re.fullmatch(r"0x[0-9a-fA-F]{4}", value) for value in ids):
+            devices.add(":".join(value[2:] for value in ids))
+    return ", ".join(sorted(devices)) or "unknown"
 
 
 def live_checks(expected_pid=None):
     data = dict(build="unknown", driver="unknown", compositor="unknown",
-                sdl="unknown", sha256="unknown", path="unknown", verified=False)
+                sdl="unknown", sha256="unknown", path="unknown", verified=False, packaging="unknown")
     try:
         pid, = subprocess.check_output(["pgrep", "-u", str(os.getuid()), "-x", "cs2"],
                                        stderr=subprocess.DEVNULL, text=True).split()
@@ -262,6 +286,7 @@ def live_checks(expected_pid=None):
         exe = (proc / "exe").resolve(strict=True)
         game, = [p.parent for p in launchers if exe == p.parent / "bin/linuxsteamrt64/cs2"]
         data["pid"] = pid
+        data["packaging"] = steam_packaging(game.parents[3])
         manifest = (game.parents[2] / "appmanifest_730.acf").read_text()
         data["build"], = re.findall(r'"buildid"\s+"([0-9]+)"', manifest)
         env = (proc / "environ").read_bytes().split(b"\0")
@@ -278,7 +303,22 @@ def live_checks(expected_pid=None):
     return data
 
 
-if action == "verify":
+if action == "report":
+    result = live_checks()
+    fields = {key: result[key] for key in REPORT_FIELDS}
+    fields["verified"] = "yes" if fields["verified"] else "no"
+    session = os.getenv("XDG_SESSION_TYPE")
+    if session not in ("wayland", "x11", "tty"):
+        session = "unknown"
+    print("# CS2 mouse and frame-time report\n\n## Observed\n")
+    print("- CS2 build: {build}\n- Requested SDL driver: {driver}\n- Wayland compositor: {compositor}"
+          "\n- Mapped SDL: {sdl}\n- SDL SHA-256: {sha256}\n- Native Wayland verified: {verified}"
+          "\n- Steam packaging: {packaging}".format(**fields))
+    print(f"- GPU PCI IDs: {gpu_ids()}\n- Session: {session}")
+    print("\n## User-reported\n")
+    for label in ("FPS", "Refresh rate", "VRR", "VSync", "Alt+Tab symptoms"):
+        print(f"- {label}: unknown")
+elif action == "verify":
     result = live_checks()
     print("CS2 build: {build}\nRequested SDL driver: {driver}\nWayland compositor: {compositor}"
           "\nMapped SDL ({sdl}): {path}\nSDL SHA-256: {sha256}".format(**result))
@@ -562,8 +602,8 @@ revert_all() {
 }
 
 case "$ACTION" in
-    verify)
-        diagnostics verify
+    verify|report)
+        diagnostics "$ACTION"
         ;;
     status)
         show_status
