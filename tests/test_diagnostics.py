@@ -131,6 +131,8 @@ u_str ESTAB 0 0 {self.home}/wayland-1 300 * 200 users:(("compositor",pid=5,fd=6)
             self.assertNotIn(private, result.stdout)
 
     def test_report_matches_live_library_and_filters_device_data(self):
+        del self.env["STEAM_DIR"]  # Discover both clients instead of selecting the fixture root.
+        self.write("steam/steamapps/common/Counter-Strike Global Offensive/game/cs2.sh", "")
         root = self.home / "snap/steam/common/.local/share/Steam"
         self.game = root / "steamapps/common/Counter-Strike Global Offensive/game"
         self.write(self.game / "cs2.sh", "")
