@@ -31,8 +31,11 @@ class Rollback(unittest.TestCase):
             stub.write_text("#!/bin/sh\n" + body + "\n")
             stub.chmod(0o755)
 
-    def shell(self, action, success=True):
+    def shell(self, action, success=True, race=False):
         functions, dispatch, _ = SCRIPT.read_text().partition('\ncase "$ACTION" in')
+        if race:
+            functions = functions.replace('    exchange(stage, target)',
+                                          '    target.write_text("update\\n")\n    exchange(stage, target)', 1)
         self.assertTrue(dispatch, "expected to load functions without running the CLI")
         result = subprocess.run(["bash"], input=functions + "\n" + action,
                                 cwd=self.home, env=self.env, text=True, capture_output=True)
@@ -43,7 +46,7 @@ class Rollback(unittest.TestCase):
         self.shell('''
 for f in "${CS2_SCRIPTS[@]}" "${SLR_ENTRIES[@]}"; do
     echo wayland > "$f.new"
-    install_owned_file "$f" "$f.new"
+    install_owned_file "$f" "$f.new" "$(source_pin "$f")"
 done
 ''')
 
@@ -119,20 +122,27 @@ done
         backup = Path(f"{self.launcher}.backup-before-wayland-fix")
         backup.write_text("old\n")
         original = self.launcher.read_bytes()
-        self.shell('f=${CS2_SCRIPTS[0]}; echo patch > "$f.new"; install_owned_file "$f" "$f.new"',
+        self.shell('patch_cs2_sh "${CS2_SCRIPTS[0]}"',
                    success=False)
         self.assertIn("legacy", self.shell("revert_all", success=False))
         self.assertEqual(self.launcher.read_bytes(), original)
         self.assertEqual(backup.read_text(), "old\n")
 
+    def test_update_at_replacement_survives_apply_and_revert(self):
+        self.shell('patch_cs2_sh "${CS2_SCRIPTS[0]}"', success=False, race=True)
+        self.assertEqual(self.launcher.read_text(), "update\n")
+        self.shell('patch_slr_entry "${SLR_ENTRIES[0]}"')
+        self.shell('revert_all', success=False, race=True)
+        self.assertEqual(self.runtime.read_text(), "update\n")
+
     def test_interruption_before_atomic_replace_preserves_original(self):
         original = self.launcher.read_bytes()
-        mv = self.home / "mv"
-        mv.write_text("#!/bin/sh\nexit 1\n")
-        mv.chmod(0o755)
-        self.shell('f=${CS2_SCRIPTS[0]}; echo patch > "$f.new"; install_owned_file "$f" "$f.new"',
+        interpreter = self.home / "python3"
+        interpreter.write_text("#!/bin/sh\nexit 1\n")
+        interpreter.chmod(0o755)
+        self.shell('patch_cs2_sh "${CS2_SCRIPTS[0]}"',
                    success=False)
-        mv.unlink()
+        interpreter.unlink()
         self.assertEqual(self.launcher.read_bytes(), original)
         self.assertEqual(Path(f"{self.launcher}.backup-before-wayland-fix").read_bytes(), original)
         self.shell("revert_all", success=False)

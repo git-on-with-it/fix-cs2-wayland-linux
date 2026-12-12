@@ -132,6 +132,41 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(self.launcher.read_text(), "export SDL_VIDEO_DRIVER=wayland\n")
         self.assertEqual(backup.read_text(), "stale\n")
 
+    def test_update_during_generation_is_not_adopted_as_original(self):
+        stub = self.home / "sed"
+        stub.write_text(f'''#!/bin/sh
+/usr/bin/sed "$@"
+if [ "$3" = "{self.launcher}" ]; then echo updated > "$3"; fi
+''')
+        stub.chmod(0o755)
+        result = self.apply("--legacy")
+        self.assertEqual(self.launcher.read_text(), "updated\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(Path(f"{self.launcher}.backup-before-wayland-fix").exists())
+
+    def test_runtime_mode_change_during_generation_stops_install(self):
+        stub = self.home / "awk"
+        stub.write_text(f'''#!/bin/sh
+/usr/bin/awk "$@"
+if [ "$4" = "{self.entry}" ]; then chmod 700 "$4"; fi
+''')
+        stub.chmod(0o755)
+        result = self.apply("--patch-sniper")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.entry.stat().st_mode & 0o777, 0o700)
+        self.assertNotIn("WAYLAND_DISPLAY", self.entry.read_text())
+
+    def test_repair_started_after_preflight_blocks_replacement(self):
+        stub = self.home / "cp"
+        stub.write_text(f'''#!/bin/sh
+/usr/bin/cp "$@"
+mkdir -p "{self.steam}/steamapps/downloading/730"
+''')
+        stub.chmod(0o755)
+        result = self.apply("--legacy")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("x11", self.launcher.read_text())
+
     def test_quoted_launcher(self):
         self.launcher.write_text('  export SDL_VIDEO_DRIVER="x11" # default\n')
         result = self.apply("--legacy")

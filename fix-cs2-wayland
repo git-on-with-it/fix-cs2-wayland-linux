@@ -578,7 +578,8 @@ show_status() {
 }
 
 patch_cs2_sh() (
-    local f="$1" tmp expected
+    local f="$1" tmp expected pin
+    pin=$(source_pin "$f")
     local assignment="^([[:blank:]]*export[[:blank:]]+SDL_VIDEO_DRIVER=)([\"']?)(x11|wayland|)\\2([[:blank:]]+#.*|[[:blank:]]*)$"
     local -a lines
     mapfile -t lines < <(grep -E '^[[:blank:]]*[^#]*SDL_VIDEO_DRIVER=' "$f")
@@ -596,12 +597,12 @@ patch_cs2_sh() (
     sed -E "s/$assignment/\\1\\2wayland\\2\\4/" "$f" > "$tmp"
     grep -Fxq -- "$expected" "$tmp"
     bash -n "$tmp"
-    chmod --reference="$f" "$tmp"
-    install_owned_file "$f" "$tmp"
+    install_owned_file "$f" "$tmp" "$pin"
 )
 
 patch_slr_entry() (
-    local f="$1" tmp block
+    local f="$1" tmp block pin
+    pin=$(source_pin "$f")
     block=$(cat <<'EOF'
 if [ -n "${XDG_RUNTIME_DIR-}" ] && [ -S "${XDG_RUNTIME_DIR}/../${WAYLAND_DISPLAY:-wayland-0}" ] && [ ! -e "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}" ]; then
     ln -sT "../${WAYLAND_DISPLAY:-wayland-0}" "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}"
@@ -627,8 +628,7 @@ EOF
     awk -v block="$block" '{print} $0 == "set -eu" {print block}' "$f" > "$tmp"
     [[ $(grep -A3 -x 'set -eu' "$tmp" | tail -n +2) == "$block" ]]
     sh -n "$tmp"
-    chmod --reference="$f" "$tmp"
-    install_owned_file "$f" "$tmp"
+    install_owned_file "$f" "$tmp" "$pin"
 )
 
 install_snap_wayland_bridge() (
@@ -679,6 +679,11 @@ file_hash() {
     [[ -f $1 && ! -L $1 ]] || return 1
     sum=$(sha256sum < "$1") || return 1
     printf '%s\n' "${sum%% *}"
+}
+
+source_pin() {
+    local hash mode
+    hash=$(file_hash "$1") && mode=$(stat -c %a -- "$1") && printf '%s %s\n' "$hash" "$mode"
 }
 
 # Publish complete records without replacing existing files or following links.
@@ -733,6 +738,72 @@ ensure_owned_link() {
         record_ownership "$link" "$record"
 }
 
+# Exchange keeps a racing writer's file reachable even if recovery is interrupted.
+replace_patch() {
+    python3 -I - "$1" "$2" "$3" <<'PY'
+import ctypes
+import hashlib
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+target, candidate = map(Path, sys.argv[1:3])
+record = sys.argv[3]
+backup = Path(f"{target}.backup-before-wayland-fix")
+owner = Path(f"{target}.wayland-owner")
+stage = None
+
+
+def matches(path, digest):
+    info = path.lstat()
+    return (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == mode
+            and hashlib.sha256(path.read_bytes()).hexdigest() == digest)
+
+
+def idle():
+    apps, app = (target.parents[3], 730) if target.name == "cs2.sh" else (target.parents[2], 1628350)
+    manifest = apps / f"appmanifest_{app}.acf"
+    return (not (apps / "downloading" / str(app)).exists() and
+            (not manifest.exists() or re.findall(r'"StateFlags"\s+"(\d+)"', manifest.read_text(), re.I) == ["4"]))
+
+
+def exchange(a, b):
+    if rename(-100, os.fsencode(a), -100, os.fsencode(b), 2):  # AT_FDCWD, RENAME_EXCHANGE
+        raise OSError(os.strerror(ctypes.get_errno()))
+
+
+try:
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    _, original, patched, permissions = record.split()
+    mode = int(permissions, 8)
+    before, after = (patched, original) if candidate == backup else (original, patched)
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=target.name + ".exchange-", delete=False) as out:
+        stage = Path(out.name)
+        out.write(candidate.read_bytes())
+        out.flush()
+        os.fchmod(out.fileno(), mode)
+    if not (matches(stage, after) and matches(backup, original) and not owner.is_symlink()
+            and owner.read_bytes() == (record + "\n").encode() and idle() and matches(target, before)):
+        raise ValueError("Steam active or file changed")
+    exchange(stage, target)
+    try:
+        if not (matches(stage, before) and idle()):
+            raise ValueError("concurrent Steam change")
+    except (OSError, ValueError):
+        if matches(target, after):
+            exchange(target, stage)
+        raise
+    if not matches(target, after):
+        raise ValueError("replacement changed")
+    stage.unlink()
+except (AttributeError, OSError, ValueError) as error:
+    sys.exit(f"Conflict: {target}: {error}. Inspect backup, ownership and exchange file {stage} before retrying.")
+PY
+}
+
 # Callers validate a sibling temporary file before handing it over.
 install_owned_file() (
     local f=$1 tmp=$2 backup="$1.backup-before-wayland-fix" original patched mode copy record
@@ -758,8 +829,9 @@ install_owned_file() (
         ownership_conflict "$f" "existing backup or changed patch"
         return 1
     fi
-    original=$(file_hash "$f") || return 1
-    mode=$(stat -c %a -- "$f") && chmod "$mode" "$tmp" || return 1
+    [[ $(source_pin "$f") == "$3" ]] || { ownership_conflict "$f" "source changed"; return 1; }
+    read -r original mode <<< "$3"
+    chmod "$mode" "$tmp" || return 1
     copy=$(mktemp "$backup.XXXXXX") || return 1
     trap 'rm -f -- "$copy"' EXIT
     # Commit the backup and proof first. An interruption must never leave
@@ -767,21 +839,20 @@ install_owned_file() (
     cp -p -- "$f" "$copy" && [[ $(file_hash "$copy") == "$original" ]] &&
         ln -T -- "$copy" "$backup" &&
         record_ownership "$f" "patch $original $patched $mode" &&
-        [[ $(file_hash "$f") == "$original" ]] &&
-        mv -fT -- "$tmp" "$f"
+        replace_patch "$f" "$tmp" "patch $original $patched $mode"
 )
 
 revert_all() {
-    local f backup failed=0
+    local f backup record failed=0
     for f in "${CS2_SCRIPTS[@]:-}" "${SLR_ENTRIES[@]:-}"; do
         [ -n "$f" ] || continue
         backup="$f.backup-before-wayland-fix"
         [[ -e $backup || -L $backup || -e $f.wayland-owner || -L $f.wayland-owner ]] || continue
         if [[ ! -e $f.wayland-owner ]]; then
             ownership_conflict "$f" "legacy or incomplete backup without proof" || failed=1
-        elif ! verified_patch "$f"; then
+        elif ! record=$(cat -- "$f.wayland-owner") || ! verified_patch "$f"; then
             ownership_conflict "$f" "patch, permissions or backup changed" || failed=1
-        elif mv -fT -- "$backup" "$f" && rm -- "$f.wayland-owner"; then
+        elif replace_patch "$f" "$backup" "$record" && rm -- "$backup" "$f.wayland-owner"; then
             echo "Restored: $f"
         else
             failed=1
