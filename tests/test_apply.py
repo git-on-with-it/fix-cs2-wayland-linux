@@ -153,9 +153,10 @@ if [ "$4" = "{self.entry}" ]; then chmod 700 "$4"; fi
         self.stub("cp", f'''/usr/bin/cp "$@"
 mkdir -p "{self.steam}/steamapps/downloading/730"
 ''')
-        result = self.apply("--legacy")
+        result = self.apply("--legacy", "--patch-sniper")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("x11", self.launcher.read_text())
+        self.assertNotIn("WAYLAND_DISPLAY", self.entry.read_text())
 
     def test_quoted_launcher(self):
         self.launcher.write_text('  export SDL_VIDEO_DRIVER="x11" # default\n')

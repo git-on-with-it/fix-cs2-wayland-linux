@@ -835,7 +835,7 @@ ensure_owned_link() {
 
 # Exchange keeps a racing writer's file reachable even if recovery is interrupted.
 replace_patch() {
-    python3 -I - "$1" "$2" "$3" <<'PY'
+    python3 -I - "$1" "$2" "$3" "${STEAM_MANIFESTS[@]}" <<'PY'
 import ctypes
 import hashlib
 import os
@@ -859,10 +859,13 @@ def matches(path, digest):
 
 
 def idle():
-    apps, app = (target.parents[3], 730) if target.name == "cs2.sh" else (target.parents[2], 1628350)
-    manifest = apps / f"appmanifest_{app}.acf"
-    return (not (apps / "downloading" / str(app)).exists() and
-            (not manifest.exists() or re.findall(r'"StateFlags"\s+"(\d+)"', manifest.read_text(), re.I) == ["4"]))
+    for manifest in map(Path, sys.argv[4:]):
+        app = manifest.stem.split("_")[-1]
+        if (manifest.parent / "downloading" / app).exists():
+            return False
+        if manifest.exists() and re.findall(r'"StateFlags"\s+"(\d+)"', manifest.read_text(), re.I) != ["4"]:
+            return False
+    return True
 
 
 def exchange(a, b):
@@ -1006,6 +1009,7 @@ remove_guidance() {
     echo "In CS2 Launch Options: Remove only SDL_VIDEO_DRIVER=wayland and the %command% placeholder if you added it; keep your other flags."
 }
 
+STEAM_MANIFESTS=()
 check_steam_idle() {
     local apps=$1 app=$2 manifest="$1/appmanifest_$2.acf"
     # StateFlags 4 alone means fully installed, without an update/validation flag.
@@ -1014,6 +1018,7 @@ check_steam_idle() {
         echo "Steam app $app may be updating or under repair. Finish the repair/update and retry." >&2
         return 1
     fi
+    STEAM_MANIFESTS+=("$manifest")
 }
 
 if [[ $ACTION == apply || $ACTION == revert ]]; then
