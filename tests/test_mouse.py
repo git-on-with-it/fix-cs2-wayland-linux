@@ -1,0 +1,156 @@
+import subprocess
+import unittest
+
+import test_diagnostics
+
+
+class MouseTest(unittest.TestCase):
+    write = test_diagnostics.Diagnostics.write
+    profile = test_diagnostics.Diagnostics.profile
+
+    def setUp(self):
+        test_diagnostics.Diagnostics.setUp(self)
+        test_diagnostics.Diagnostics.running(self)
+        self.write("steamapps/appmanifest_730.acf", '"StateFlags" "4" "buildid" "1"')
+        self.write(self.game / "csgo/maps/de_dust2.vpk", "")
+        self.write("proc/meminfo", "MemAvailable: 8000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+        self.write("pgrep", "#!/bin/sh\n[ -f active ] || exit 1\necho 425\n", 0o755)
+        self.script.write_text(self.script.read_text().replace(
+            "from pathlib import Path", "from pathlib import Path\n" + FIXTURES))
+
+    def run_test(self, scenario="", votes="yes 1\nyes 2\n"):
+        self.env["SCENARIO"] = scenario
+        return subprocess.run([self.script, "--test"], env=self.env, cwd=self.home, text=True,
+                              input=votes, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=5)
+
+    def test_existing_game_is_left_alone(self):
+        self.write("active", "")
+        result = self.run_test()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already running", result.stdout)
+        self.assertNotIn("launch:", result.stdout)
+        self.assertNotIn("signal:", result.stdout)
+
+    def test_two_verified_swapless_sessions(self):
+        result = self.run_test()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count("launch: -applaunch 730 -insecure +map de_dust2"), 2)
+        self.assertEqual(result.stdout.count("Alt+Tab"), 2)
+        self.assertIn("PASS", result.stdout)
+
+    def failed(self, *args):
+        result = self.run_test(*args)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("PASS", result.stdout)
+        self.assertNotIn("Traceback", result.stdout)
+        return result.stdout
+
+    def test_pressure_after_verification_stops_only_owned_game(self):
+        for scenario in ("ram", "swap"):
+            with self.subTest(scenario=scenario):
+                output = self.failed(scenario)
+                self.assertIn("90 seconds reached", output)
+                self.assertEqual(output.count("signal:"), 1)
+                self.assertNotIn("Alt+Tab", output)
+                self.write("proc/meminfo", "MemAvailable: 8000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+
+    def test_update_retry_waits_for_complete_new_build(self):
+        self.write("logs/console_log.txt", "GameAction [AppID 730,] LaunchApp failed with AppError_19 \n")
+        result = self.run_test("update")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count("launch:"), 3)
+        self.assertIn("build 2", result.stdout)
+
+    def test_second_update_error_does_not_loop(self):
+        self.assertEqual(self.failed("repeat").count("launch:"), 2)
+
+    def test_duplicate_vote_cannot_confirm_second_session(self):
+        self.assertEqual(self.failed("", "yes 1\nyes 1\n").count("Alt+Tab"), 2)
+
+    def test_early_exit_or_failed_live_check_never_prompts(self):
+        self.assertNotIn("Alt+Tab", self.failed("early"))
+        self.write("sockets", "")
+        self.assertNotIn("Alt+Tab", self.failed())
+
+    def test_unrelated_offline_session_never_signalled(self):
+        output = self.failed("unrelated")
+        self.assertIn("Unrelated", output)
+        self.assertNotIn("signal:", output)
+
+    def test_changed_build_after_second_check_invalidates_pair(self):
+        self.assertEqual(self.failed("changed").count("Alt+Tab"), 1)
+
+    def test_changed_sdl_invalidates_pair(self):
+        self.assertEqual(self.failed("sdl").count("Alt+Tab"), 1)
+
+    def test_changed_sniper_invalidates_pair(self):
+        self.write("steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point", "stock")
+        self.assertIn("changed", self.failed("sniper"))
+
+
+FIXTURES = """
+import signal, termios, select, time
+scenario = os.environ["SCENARIO"]
+active = Path("active")
+clock = 0
+requests = 0
+manifest = Path("steamapps/appmanifest_730.acf")
+time.monotonic = lambda: clock
+def tick(seconds):
+    global clock
+    clock += seconds
+    if not active.exists() and scenario in ("update", "repeat"):
+        if clock == 1:
+            manifest.write_text(f'"StateFlags" "6" "buildid" "{requests+1}"')
+        if clock == 2:
+            manifest.write_text(f'"StateFlags" "4" "buildid" "{requests+1}"')
+        if clock > 4:
+            clock = 2000
+time.sleep = tick
+os.pidfd_open = lambda pid: os.open(os.devnull, os.O_RDONLY)
+def poll(read, write, error, timeout):
+    tick(timeout)
+    if clock == 92 and scenario in ("ram", "swap"):
+        ram = 100000 if scenario == "ram" else 8000000
+        swap = 0 if scenario == "ram" else 4000000
+        Path("proc/meminfo").write_text(f"MemAvailable: {ram} kB\\nSwapTotal: {swap} kB\\nSwapFree: 0 kB\\n")
+    if clock == 93 and scenario == "changed" and requests == 2:
+        manifest.write_text('"StateFlags" "4" "buildid" "2"')
+    if clock >= (89 if scenario == "early" else 95):
+        active.unlink(missing_ok=True)
+        return read, [], []
+    return [], [], []
+select.select = poll
+os.isatty = lambda fd: True
+termios.tcflush = lambda *args: None
+def stop(fd, sig):
+    print("signal:", fd, sig)
+    active.unlink()
+signal.pidfd_send_signal = stop
+real_run = subprocess.run
+def run(args, **kw):
+    if args[0] in ("pgrep", "ss"):
+        return real_run(args, **kw)
+    global clock, requests
+    requests += 1
+    if requests == 2 and scenario in ("update", "repeat") and clock < 2:
+        sys.exit("premature retry")
+    clock = 0
+    print("launch:", *args[1:])
+    if scenario == "repeat" or (scenario == "update" and requests == 1):
+        Path("logs").mkdir(exist_ok=True)
+        with Path("logs/console_log.txt").open("a") as log:
+            print("GameAction [AppID 730,] LaunchApp failed with AppError_19 ", file=log)
+        return subprocess.CompletedProcess(args, 0)
+    active.touch()
+    if requests == 2 and scenario == "sdl":
+        next(Path("steamapps").rglob("libSDL3.so.0")).write_text("new")
+    if requests == 2 and scenario == "sniper":
+        next(Path("steamapps").rglob("_v2-entry-point")).write_text("patched")
+    if scenario == "unrelated":
+        args = args[:-1]
+    Path("proc/425/cmdline").write_bytes(b"cs2\\0" + b"\\0".join(os.fsencode(a) for a in args[3:]) + b"\\0")
+    return subprocess.CompletedProcess(args, 0)
+subprocess.run = run
+"""
