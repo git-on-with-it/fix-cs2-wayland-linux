@@ -97,7 +97,9 @@ and access to `/proc`. Steam Snap setup also needs a systemd user manager.
 - **Mouse still sticks:** test horizontal and vertical motion before and
   after Alt+Tab. For a monitored pair, leave Steam open, exit CS2 and run
   `./fix-cs2-wayland --test` in a terminal (Python 3.9+ with Linux pidfd
-  support). It requests two offline Dust II starts with temporary
+   support). It needs a recognized Steam client root (native, Snap or
+   Flatpak) with a single owner for the selected game library. It requests
+   two offline Dust II starts with temporary
   `-insecure +map de_dust2` arguments. Never save those in Launch Options.
   Stay in each run for at least 90 seconds, quit after the live check and
    confirm each result separately. Enter `1` or `yes 1` for the first

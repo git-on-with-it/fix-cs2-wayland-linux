@@ -1,3 +1,6 @@
+import os
+import pty
+import select
 import subprocess
 import unittest
 
@@ -8,6 +11,9 @@ class MouseTest(GameFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.running()
+        self.native = self.home / ".steam/root"
+        self.native.parent.mkdir()
+        self.native.symlink_to(self.home)
         self.write("steamapps/appmanifest_730.acf", '"StateFlags" "4" "buildid" "1"')
         self.write(self.game / "csgo/maps/de_dust2.vpk", "")
         self.write("proc/meminfo", "MemAvailable: 8000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
@@ -51,7 +57,12 @@ class MouseTest(GameFixture, unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.count("launch:"), 2)
 
+    def test_unknown_client_does_not_launch_native_by_default(self):
+        self.native.unlink()
+        self.assertNotIn("launch:", self.failed())
+
     def test_external_library_uses_snap_client_and_shader_log(self):
+        self.native.unlink()
         root = self.home / "snap/steam/common/.local/share/Steam"
         self.write(root / "steamapps/libraryfolders.vdf", f'"path" "{self.home}"')
         self.env["STEAM_DIR"] = str(root)
@@ -146,6 +157,30 @@ class MouseTest(GameFixture, unittest.TestCase):
         for votes, launches in (("no\n1\n2\n", 1), ("", 1), ("yes 1\nyes 1\n", 2)):
             self.assertEqual(self.failed("", votes).count("launch:"), launches)
 
+    def test_pasted_second_vote_is_flushed_from_terminal(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        self.env["SCENARIO"] = ""
+        with subprocess.Popen([self.script, "--test"], cwd=self.home, env=self.env,
+                              stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+            try:
+                output = b""
+                for number, response in ((1, b"1\n2\n"), (2, b"no\n")):
+                    prompt = f"yes {number} to confirm, no to stop: ".encode()
+                    while prompt not in output:
+                        self.assertTrue(select.select([proc.stdout], [], [], 3)[0], output)
+                        chunk = os.read(proc.stdout.fileno(), 4096)
+                        self.assertTrue(chunk, output)
+                        output += chunk
+                    os.write(master, response)
+                output += proc.communicate(timeout=3)[0]
+                self.assertNotIn(b"PASS", output)
+                self.assertIn(b"Round not confirmed", output)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
     def test_early_exit_or_failed_live_check_never_prompts(self):
         self.assertNotIn("Alt+Tab", self.failed("early"))
         self.write("sockets", "")
@@ -234,8 +269,9 @@ def waitid(*args):
                                      si_status=11 if scenario == "crash" else 1)
     raise ChildProcessError
 os.waitid = waitid
-os.isatty = lambda fd: True
-termios.tcflush = lambda *args: None
+if not os.isatty(3):
+    os.isatty = lambda fd: True
+    termios.tcflush = lambda *args: None
 def stop(fd, sig):
     print("signal:", fd, sig)
     active.unlink()

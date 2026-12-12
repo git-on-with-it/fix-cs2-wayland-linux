@@ -106,14 +106,13 @@ is_steam_snap_installed() {
 
 SNAP_ROOT="$HOME/snap/steam/common/.local/share/Steam"
 FLATPAK_ROOT="$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
-STEAM_ROOTS=(
+NATIVE_ROOTS=(
     "$HOME/.local/share/Steam"
     "$HOME/steam"
     "$HOME/.steam/steam"
     "$HOME/.steam/root"
-    "$SNAP_ROOT"
-    "$FLATPAK_ROOT"
 )
+STEAM_ROOTS=("${NATIVE_ROOTS[@]}" "$SNAP_ROOT" "$FLATPAK_ROOT")
 if [[ -n ${STEAM_DIR:-} ]]; then STEAM_ROOTS=("$STEAM_DIR"); fi
 
 discover_steam_libraries() {
@@ -152,18 +151,28 @@ for root in "${STEAM_ROOTS[@]}"; do
     [[ -d $root ]] || continue
     root=$(readlink -f -- "$root")
     [[ ! ${clients[$root]+yes} ]] || continue
-    clients[$root]=1
+    package=unknown
+    if [[ $root -ef $SNAP_ROOT ]]; then
+        package=Snap
+    elif [[ $root -ef $FLATPAK_ROOT ]]; then
+        package=Flatpak
+    else
+        for native in "${NATIVE_ROOTS[@]}"; do
+            if [[ $root -ef $native ]]; then package=native; break; fi
+        done
+    fi
+    clients[$root]=$package
     mapfile -t candidates < <(discover_steam_libraries "$root")
     entries=()
     count=${#CS2_SCRIPTS[@]}
     for lib in "${candidates[@]}"; do
-        installations+=("$root" "$lib")
+        installations+=("$root" "$lib" "$package")
         [[ ! -f $lib/$LAUNCHER_PATH ]] || CS2_SCRIPTS+=("$lib/$LAUNCHER_PATH")
         [[ ! -f $lib/$SNIPER_PATH ]] || entries+=("$lib/$SNIPER_PATH")
     done
     if [[ $ACTION != apply && $ACTION != revert ]] || (( ${#CS2_SCRIPTS[@]} > count )); then
         SLR_ENTRIES+=("${entries[@]}")
-        if [[ $root -ef $SNAP_ROOT ]]; then SELECTED_SNAP=1; fi
+        if [[ $package == Snap ]]; then SELECTED_SNAP=1; fi
     fi
 done
 if [[ $ACTION == apply || $ACTION == revert ]]; then
@@ -175,7 +184,7 @@ fi
 
 diagnostics() {
     python3 -I - "$1" "$HOST_RUNTIME_DIR" "$WAYLAND_SOCK" "$LAUNCHER_PATH" "$SNIPER_PATH" \
-        "$SNAP_ROOT" "$FLATPAK_ROOT" "${installations[@]}" 3<&0 <<'PY'
+        "${installations[@]}" 3<&0 <<'PY'
 import hashlib
 import os
 import re
@@ -189,9 +198,12 @@ import termios
 import time
 from pathlib import Path
 
-action, runtime, display, launcher_path, sniper_path, snap, flatpak, *roots = sys.argv[1:]
-paths = map(Path, roots)
-libraries = list(zip(paths, paths))
+action, runtime, display, launcher_path, sniper_path, *roots = sys.argv[1:]
+libraries = []
+packages = {}
+for client, lib, package in zip(roots[::3], roots[1::3], roots[2::3]):
+    libraries.append((Path(client), Path(lib)))
+    packages[Path(client)] = package
 games = [(client, lib, lib / launcher_path) for client, lib in libraries
          if (lib / launcher_path).is_file()]
 
@@ -298,17 +310,6 @@ def mapped_sdl(proc, game):
 REPORT_FIELDS = ("build", "driver", "compositor", "sdl", "sha256", "verified", "packaging")
 
 
-def steam_packaging(root):
-    home = Path.home()
-    if root == Path(snap).resolve():
-        return "Snap"
-    if root == Path(flatpak).resolve():
-        return "Flatpak"
-    if root in (home / ".local/share/Steam", home / "steam", home / ".steam/steam", home / ".steam/root"):
-        return "native"
-    return "unknown"
-
-
 def gpu_ids():
     devices = set()
     for card in Path("/sys/class/drm").glob("card[0-9]*/device"):
@@ -334,7 +335,7 @@ def live_checks(expected_pid=None):
         (client, root, launcher), = [item for item in games
                                      if exe == item[2].parent / "bin/linuxsteamrt64/cs2"]
         game = launcher.parent
-        data["packaging"] = steam_packaging(client)
+        data["packaging"] = packages[client]
         data["build"], _ = build_state(root)
         env = (proc / "environ").read_bytes().split(b"\0")
         drivers = {v.split(b"=", 1)[1] for v in env
@@ -468,13 +469,15 @@ def test_launch(client, root, launcher, retry):
     game = launcher.parent
     if game_pid():
         sys.exit("CS2 already running; close it first.")
-    packaging = steam_packaging(client)
+    packaging = packages[client]
     if packaging == "Snap":
         steam = ["/snap/bin/steam"]
     elif packaging == "Flatpak":
         steam = ["flatpak", "run", "com.valvesoftware.Steam"]
-    else:
+    elif packaging == "native":
         steam = ["steam"]
+    else:
+        sys.exit("Unknown Steam client packaging; select a recognized client root with STEAM_DIR.")
     # A fresh inert argument ties the process to this request, even on PID reuse.
     flags = ["-insecure", "+map", "de_dust2", "-wayland-test-" + secrets.token_hex(12)]
     if low_memory():
@@ -579,7 +582,7 @@ def report():
     if len(games) == 1 and result["build"] == "unknown":
         client, root, _ = games[0]
         try:
-            result["packaging"] = steam_packaging(client)
+            result["packaging"] = packages[client]
             result["build"], _ = build_state(root)
         except (OSError, RuntimeError, ValueError):
             pass
