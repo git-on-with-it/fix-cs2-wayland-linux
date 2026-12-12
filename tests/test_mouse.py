@@ -101,6 +101,15 @@ class MouseTest(unittest.TestCase):
         self.assertNotIn("Traceback", result.stdout)
         return result.stdout
 
+    def test_pressure_while_discovering_game_or_waiting_on_wrapper(self):
+        for scenario in ("discover", "wrapper", "wrapper_game"):
+            with self.subTest(scenario=scenario):
+                self.write("proc/meminfo", "MemAvailable: 8000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+                output = self.failed(scenario)
+                self.assertIn("Low memory", output)
+                self.assertEqual(output.count("signal:"), int(scenario == "wrapper_game"))
+                self.assertNotIn("90 seconds reached", output)
+
     def test_pressure_after_verification_stops_only_owned_game(self):
         for scenario in ("ram", "swap"):
             with self.subTest(scenario=scenario):
@@ -157,6 +166,10 @@ time.monotonic = lambda: clock
 def tick(seconds):
     global clock
     clock += seconds
+    if clock == 2 and scenario in ("wrapper", "discover", "wrapper_game"):
+        Path("proc/meminfo").write_text("MemAvailable: 1 kB\\nSwapTotal: 0 kB\\nSwapFree: 0 kB\\n")
+    if clock >= 4 and scenario in ("wrapper", "discover"):
+        sys.exit("missed pressure")
     if scenario == "settle" and clock == 98:
         manifest.write_text('"StateFlags" "4" "buildid" "1"')
     if scenario in ("delayed", "fatal", "unrelated") and clock == 4:
@@ -217,6 +230,8 @@ def run(args, **kw):
             print("GameAction [AppID 730,] LaunchApp failed with AppError_19 ", file=log)
         return subprocess.CompletedProcess(args, 0)
     active.touch()
+    if scenario in ("wrapper", "discover"):
+        active.unlink()
     if requests == 2 and scenario == "sdl":
         next(Path("steamapps").rglob("libSDL3.so.0")).write_text("new")
     if requests == 2 and scenario == "sniper":
@@ -232,4 +247,12 @@ def run(args, **kw):
         return result
     return subprocess.CompletedProcess(args, 0)
 subprocess.run = run
+real_popen = subprocess.Popen
+def popen(args, **kw):
+    if args[0] in ("pgrep", "ss"):
+        return real_popen(args, **kw)
+    process = run(args, **kw)
+    process.poll = lambda: None if scenario.startswith("wrapper") else process.returncode
+    return process
+subprocess.Popen = popen
 """

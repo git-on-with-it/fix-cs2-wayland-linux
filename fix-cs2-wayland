@@ -383,6 +383,55 @@ def launcher_runtime_fingerprint(client, launcher):
                  for path in files)
 
 
+def wrapper_status(launch, packaging):
+    status = launch.poll()
+    if status and not (packaging == "Snap" and status == 1):
+        raise subprocess.CalledProcessError(status, launch.args)
+    return status
+
+
+def wait_for_game(launch, packaging, root, build, log, offset, retry):
+    update = activity = False
+    grace = None
+    requested = time.monotonic()
+    while True:
+        status = wrapper_status(launch, packaging)
+        if pid := game_pid():
+            return pid
+        if low_memory():
+            sys.exit("Low memory; test aborted. Steam may still start CS2; check and close it.")
+        elapsed = time.monotonic() - requested
+        if elapsed >= 1800 or (status is None and elapsed >= 30):
+            sys.exit("Timed out waiting for CS2.")
+        if status == 1 and grace is None and not activity:
+            grace = elapsed + 15
+            print("Steam Snap exited 1; waiting up to 15 seconds for CS2 launch activity.", flush=True)
+        if not update and log.exists():
+            with log.open("rb") as stream:
+                stream.seek(offset)
+                for line in stream:
+                    if b"GameAction [AppID 730," not in line:
+                        continue
+                    if b"LaunchApp failed with AppError_19 " in line:
+                        update = True
+                    elif not re.search(rb"LaunchApp changed task to (ProcessingShaderCache|UpdatingApp)\b", line):
+                        continue
+                    if not activity:
+                        print("Steam is updating CS2 or processing shaders; waiting for launch.", flush=True)
+                        activity = True
+                offset = stream.tell()
+        if update:
+            if not retry:
+                sys.exit("Another Steam update required; restart --test.")
+            current, state = build_state(root)
+            if status is not None and state == INSTALLED and current != build:
+                print("Steam update complete; retrying once.", flush=True)
+                return None
+        elif not activity and grace is not None and elapsed >= grace:
+            raise subprocess.CalledProcessError(status, launch.args)
+        time.sleep(1)
+
+
 def test_launch(client, root, launcher, retry):
     game = launcher.parent
     if game_pid():
@@ -402,41 +451,10 @@ def test_launch(client, root, launcher, retry):
     mode = launcher_runtime_fingerprint(client, launcher)
     log = client / "logs/console_log.txt"
     offset = log.stat().st_size if log.exists() else 0
-    update = False
-    launch = subprocess.run(steam + ["-applaunch", "730", *flags], timeout=30)
-    provisional = packaging == "Snap" and launch.returncode == 1
-    if provisional:
-        print("Steam Snap exited 1; waiting up to 15 seconds for CS2 launch activity.", flush=True)
-    else:
-        launch.check_returncode()
-    requested = time.monotonic()
-    while not (pid := game_pid()):
-        elapsed = time.monotonic() - requested
-        if elapsed >= 1800:
-            sys.exit("Timed out waiting for CS2.")
-        if not update and log.exists():
-            with log.open("rb") as stream:
-                stream.seek(offset)
-                for line in stream:
-                    if b"GameAction [AppID 730," not in line:
-                        continue
-                    if b"LaunchApp failed with AppError_19 " in line:
-                        update = True
-                    elif not re.search(rb"LaunchApp changed task to (ProcessingShaderCache|UpdatingApp)\b", line):
-                        continue
-                    if provisional:
-                        print("Steam is updating CS2 or processing shaders; waiting for launch.", flush=True)
-                        provisional = False
-        if update:
-            if not retry:
-                sys.exit("Another Steam update required; restart --test.")
-            current, state = build_state(root)
-            if state == INSTALLED and current != build:
-                print("Steam update complete; retrying once.", flush=True)
-                return test_launch(client, root, launcher, retry=False)
-        elif provisional and elapsed >= 15:
-            launch.check_returncode()
-        time.sleep(1)
+    launch = subprocess.Popen(steam + ["-applaunch", "730", *flags])
+    pid = wait_for_game(launch, packaging, root, build, log, offset, retry)
+    if pid is None:
+        return test_launch(client, root, launcher, retry=False)
 
     fd = os.pidfd_open(pid)
     try:
@@ -447,7 +465,7 @@ def test_launch(client, root, launcher, retry):
             sys.exit("Unrelated CS2 session; left running.")
         start = time.monotonic()
         evidence = None
-        while not select.select([fd], [], [], 1)[0]:
+        while True:
             if low_memory():
                 if (proc / "cmdline").read_bytes() == args:
                     signal.pidfd_send_signal(fd, signal.SIGTERM)
@@ -455,6 +473,10 @@ def test_launch(client, root, launcher, retry):
             if evidence is None and time.monotonic() - start >= 90:
                 evidence = live_checks(pid)
                 print("90 seconds reached. Exit CS2 after testing movement.", flush=True)
+            if select.select([fd], [], [], 1)[0]:
+                break
+        if wrapper_status(launch, packaging) is None:
+            sys.exit("Steam wrapper still running; launch outcome unknown.")
         if not evidence or not evidence["verified"]:
             sys.exit("Early exit or Wayland not verified.")
         # Steam can clear AppRunning a few seconds after the pidfd reports exit.
