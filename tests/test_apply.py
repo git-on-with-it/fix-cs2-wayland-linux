@@ -140,6 +140,29 @@ class ApplyTests(unittest.TestCase):
                          '  export SDL_VIDEO_DRIVER="wayland" # default\n')
         self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o751)
 
+    def test_sniper_bridge_at_entry(self):
+        stock = self.home / "stock"
+        stock.write_bytes(self.entry.read_bytes())
+        result = self.apply("--patch-sniper")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        snap = self.runtime / "snap.steam"
+        link = snap / "wayland-1"
+        host = self.runtime / link.name
+
+        def run(entry):
+            subprocess.run(["sh", entry], cwd=snap, check=True,
+                           env=dict(PATH=os.defpath, XDG_RUNTIME_DIR=str(snap),
+                                    WAYLAND_DISPLAY=link.name))
+
+        for entry in (stock, self.entry):
+            run(entry)
+            self.assertTrue(link.samefile(host))
+        link.unlink()
+        run(stock)
+        self.assertFalse(os.path.lexists(link))
+        run(self.entry)
+        self.assertTrue(link.is_symlink() and link.samefile(host))
+
     def test_missing_runtime_anchor(self):
         original = b"#!/bin/sh\nset -e"
         self.entry.write_bytes(original)
