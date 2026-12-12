@@ -11,7 +11,7 @@
 #      without symlinking the host Wayland socket into snap.steam, so
 #      SteamLinuxRuntime_sniper (pressure-vessel) omits the socket from the container.
 #
-# Requirements: bash, coreutils, awk, sed; python3 for diagnostics. No sudo/root.
+# Requirements: bash, coreutils, awk, sed, cmp; python3 for diagnostics. No sudo/root.
 # Supported installs: native Steam, Ubuntu Steam Snap, Flatpak Steam, custom libraries.
 #
 # Usage:
@@ -379,25 +379,147 @@ EOF
     fi
 }
 
+ownership_conflict() {
+    echo "Conflict: $1 ($2). Preserved; inspect the file and its Wayland backup/ownership record before retrying." >&2
+    return 1
+}
+
+file_hash() {
+    local sum
+    [[ -f $1 && ! -L $1 ]] || return 1
+    sum=$(sha256sum < "$1") || return 1
+    printf '%s\n' "${sum%% *}"
+}
+
+# Publish complete records without replacing existing files or following links.
+record_ownership() (
+    local tmp
+    tmp=$(mktemp "$1.wayland-owner.XXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    printf '%s\n' "$2" > "$tmp" && ln -T -- "$tmp" "$1.wayland-owner"
+)
+
+matches_record() {
+    [[ -f $1.wayland-owner && ! -L $1.wayland-owner ]] &&
+        printf '%s\n' "$2" | cmp -s - "$1.wayland-owner"
+}
+
+verified_patch() {
+    local backup="$1.backup-before-wayland-fix" original patched mode
+    original=$(file_hash "$backup") && patched=$(file_hash "$1") &&
+        mode=$(stat -c %a -- "$backup") && [[ $(stat -c %a -- "$1") == "$mode" ]] &&
+        matches_record "$1" "patch $original $patched $mode"
+}
+
+# Bind created resources to the actual inode, not just identical content.
+resource_record() {
+    local identity hash
+    identity=$(LC_ALL=C TZ=UTC stat -c '%d:%i:%z' -- "$1") || return 1
+    if [[ $1 == "$SERVICE_PATH" ]]; then
+        hash=$(file_hash "$1") || return 1
+        printf 'service %s %s\n' "$identity" "$hash"
+    else
+        [[ -L $1 ]] || return 1
+        printf 'link %s ' "$identity"
+        readlink -- "$1"
+    fi
+}
+
+owns_resource() {
+    local record
+    record=$(resource_record "$1") && matches_record "$1" "$record"
+}
+
+ensure_owned_link() {
+    local link=$1 target=$2 record
+    if [[ -L $link && $(readlink -- "$link") == "$target" ]]; then
+        return 0  # A pre-existing working link stays user-owned.
+    fi
+    if [[ -e $link || -L $link || -e $link.wayland-owner || -L $link.wayland-owner ]]; then
+        ownership_conflict "$link" "existing socket path or ownership record"
+        return 1
+    fi
+    ln -sT -- "$target" "$link" && record=$(resource_record "$link") &&
+        record_ownership "$link" "$record"
+}
+
+# Callers validate a sibling temporary file before handing it over.
+install_owned_file() (
+    local f=$1 tmp=$2 backup="$1.backup-before-wayland-fix" original patched mode copy record
+    patched=$(file_hash "$tmp") || return 1
+    if [[ $f == "$SERVICE_PATH" ]]; then
+        if [[ -e $f || -L $f || -e $f.wayland-owner || -L $f.wayland-owner ]]; then
+            if owns_resource "$f" && cmp -s "$tmp" "$f"; then
+                rm -- "$tmp"
+                return
+            fi
+            ownership_conflict "$f" "unowned or changed service"
+            return 1
+        fi
+        ln -T -- "$tmp" "$f" && rm -- "$tmp" &&
+            record=$(resource_record "$f") && record_ownership "$f" "$record"
+        return
+    fi
+    if [[ -e $backup || -L $backup || -e $f.wayland-owner || -L $f.wayland-owner ]]; then
+        if verified_patch "$f" && cmp -s "$tmp" "$f"; then
+            rm -- "$tmp"
+            return
+        fi
+        ownership_conflict "$f" "existing backup or changed patch"
+        return 1
+    fi
+    original=$(file_hash "$f") || return 1
+    mode=$(stat -c %a -- "$f") && chmod "$mode" "$tmp" || return 1
+    copy=$(mktemp "$backup.XXXXXX") || return 1
+    trap 'rm -f -- "$copy"' EXIT
+    # Commit the backup and proof first. An interruption must never leave
+    # a patched file without a complete original.
+    cp -p -- "$f" "$copy" && [[ $(file_hash "$copy") == "$original" ]] &&
+        ln -T -- "$copy" "$backup" &&
+        record_ownership "$f" "patch $original $patched $mode" &&
+        [[ $(file_hash "$f") == "$original" ]] &&
+        mv -fT -- "$tmp" "$f"
+)
+
 revert_all() {
-    local f
+    local f backup failed=0
     for f in "${CS2_SCRIPTS[@]:-}" "${SLR_ENTRIES[@]:-}"; do
         [ -n "$f" ] || continue
-        if [ -f "${f}.backup-before-wayland-fix" ]; then
-            cp -p "${f}.backup-before-wayland-fix" "$f"
+        backup="$f.backup-before-wayland-fix"
+        [[ -e $backup || -L $backup || -e $f.wayland-owner || -L $f.wayland-owner ]] || continue
+        if [[ ! -e $f.wayland-owner ]]; then
+            ownership_conflict "$f" "legacy or incomplete backup without proof" || failed=1
+        elif ! verified_patch "$f"; then
+            ownership_conflict "$f" "patch, permissions or backup changed" || failed=1
+        elif mv -fT -- "$backup" "$f" && rm -- "$f.wayland-owner"; then
             echo "Restored: $f"
+        else
+            failed=1
         fi
     done
-    if [ -f "${SERVICE_PATH}" ]; then
-        systemctl --user disable "${SERVICE_NAME}" >/dev/null 2>&1 || true
-        rm -f "${SERVICE_PATH}"
-        systemctl --user daemon-reload >/dev/null 2>&1 || true
-        echo "Removed : ${SERVICE_PATH}"
-    fi
-    if [ -L "${SNAP_RUNTIME_DIR}/${WAYLAND_SOCK}" ]; then
-        rm -f "${SNAP_RUNTIME_DIR}/${WAYLAND_SOCK}"
-        echo "Removed : ${SNAP_RUNTIME_DIR}/${WAYLAND_SOCK}"
-    fi
+    for f in "$SERVICE_PATH" "$SNAP_RUNTIME_DIR/$WAYLAND_SOCK"; do
+        [[ -e $f.wayland-owner || -L $f.wayland-owner ]] || continue
+        if ! owns_resource "$f"; then
+            ownership_conflict "$f" "resource replaced or changed" || failed=1
+            continue
+        fi
+        if [[ $f == "$SERVICE_PATH" ]]; then
+            if ! systemctl --user disable "$SERVICE_NAME" || ! owns_resource "$f"; then
+                echo "Could not safely disable $f; check the user service and retry." >&2
+                failed=1
+                continue
+            fi
+        fi
+        if rm -- "$f" && rm -- "$f.wayland-owner"; then
+            echo "Removed : $f"
+            if [[ $f == "$SERVICE_PATH" ]]; then
+                systemctl --user daemon-reload || failed=1
+            fi
+        else
+            failed=1
+        fi
+    done
+    return "$failed"
 }
 
 case "$ACTION" in
