@@ -187,58 +187,97 @@ show_status() {
     done
 }
 
-patch_cs2_sh() {
-    local f="$1"
-    [ -f "${f}.backup-before-wayland-fix" ] || cp -p "$f" "${f}.backup-before-wayland-fix"
-    sed -i \
-        -e 's/export SDL_VIDEO_DRIVER=x11/export SDL_VIDEO_DRIVER=wayland/' \
-        -e 's/export SDL_VIDEO_DRIVER=$/export SDL_VIDEO_DRIVER=wayland/' \
-        "$f"
-    bash -n "$f"
-}
+patch_cs2_sh() (
+    local f="$1" tmp expected
+    local assignment="^([[:blank:]]*export[[:blank:]]+SDL_VIDEO_DRIVER=)([\"']?)(x11|wayland|)\\2([[:blank:]]+#.*|[[:blank:]]*)$"
+    local -a lines
+    mapfile -t lines < <(grep -E '^[[:blank:]]*[^#]*SDL_VIDEO_DRIVER=' "$f")
+    if (( ${#lines[@]} != 1 )) || [[ ! ${lines[0]} =~ $assignment ]]; then
+        echo "Unsupported SDL_VIDEO_DRIVER assignment; inspect $f" >&2
+        exit 1
+    fi
+    if [[ ${BASH_REMATCH[3]} == wayland ]]; then
+        bash -n "$f"
+        exit
+    fi
+    expected="${BASH_REMATCH[1]}${BASH_REMATCH[2]}wayland${BASH_REMATCH[2]}${BASH_REMATCH[4]}"
+    tmp=$(mktemp "$f.XXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    sed -E "s/$assignment/\\1\\2wayland\\2\\4/" "$f" > "$tmp"
+    grep -Fxq -- "$expected" "$tmp"
+    bash -n "$tmp"
+    chmod --reference="$f" "$tmp"
+    install_owned_file "$f" "$tmp"
+)
 
-patch_slr_entry() {
-    local f="$1"
-    grep -q "$MARKER" "$f" && return 0
-    [ -f "${f}.backup-before-wayland-fix" ] || cp -p "$f" "${f}.backup-before-wayland-fix"
-    awk '
-        !done && $0 == "set -eu" {
-            print
-            print "if [ -n \"${XDG_RUNTIME_DIR-}\" ] && [ -S \"${XDG_RUNTIME_DIR}/../@WDSOCK@\" ] && [ ! -e \"${XDG_RUNTIME_DIR}/@WDSOCK@\" ]; then"
-            print "    ln -sfn \"../@WDSOCK@\" \"${XDG_RUNTIME_DIR}/@WDSOCK@\""
-            print "fi"
-            done = 1
-            next
-        }
-        { print }
-    ' "$f" > "${f}.tmp"
-    sed -i 's/@WDSOCK@/\${WAYLAND_DISPLAY:-wayland-0}/g' "${f}.tmp"
-    chmod --reference="$f" "${f}.tmp"
-    mv "${f}.tmp" "$f"
-    sh -n "$f"
-}
+patch_slr_entry() (
+    local f="$1" tmp block
+    block=$(cat <<'EOF'
+if [ -n "${XDG_RUNTIME_DIR-}" ] && [ -S "${XDG_RUNTIME_DIR}/../${WAYLAND_DISPLAY:-wayland-0}" ] && [ ! -e "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}" ]; then
+    ln -sT "../${WAYLAND_DISPLAY:-wayland-0}" "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}"
+fi
+EOF
+    )
+    if [[ $(grep -cx 'set -eu' "$f") != 1 ]]; then
+        echo "Expected one 'set -eu' insertion point; inspect $f" >&2
+        exit 1
+    fi
+    if grep -Fq "$MARKER" "$f"; then
+        local existing
+        existing=$(grep -A3 -x 'set -eu' "$f" | tail -n +2)
+        if [[ $existing != "$block" && $existing != "${block/ln -sT/ln -sfn}" ]]; then
+            echo "Unrecognized Wayland bridge; inspect $f" >&2
+            exit 1
+        fi
+        sh -n "$f"
+        exit
+    fi
+    tmp=$(mktemp "$f.XXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    awk -v block="$block" '{print} $0 == "set -eu" {print block}' "$f" > "$tmp"
+    [[ $(grep -A3 -x 'set -eu' "$tmp" | tail -n +2) == "$block" ]]
+    sh -n "$tmp"
+    chmod --reference="$f" "$tmp"
+    install_owned_file "$f" "$tmp"
+)
 
-install_snap_wayland_bridge() {
-    mkdir -p -m 700 "${SNAP_RUNTIME_DIR}"
-    ln -sfn "../${WAYLAND_SOCK}" "${SNAP_RUNTIME_DIR}/${WAYLAND_SOCK}"
-    if command -v systemctl >/dev/null 2>&1; then
-        mkdir -p "${SYSTEMD_USER_DIR}"
-        cat > "${SERVICE_PATH}" <<EOF
+install_snap_wayland_bridge() (
+    local link="$SNAP_RUNTIME_DIR/$WAYLAND_SOCK" tmp="" step="locate systemctl"
+    mkdir -p -m 700 "$SNAP_RUNTIME_DIR"
+    ensure_owned_link "$link" "../$WAYLAND_SOCK"
+    trap '
+        if (( $? != 0 )); then
+            if [[ -S $link ]]; then
+                echo "Snap bridge is session-only; login persistence is unconfirmed." >&2
+            fi
+            echo "Could not $step. Check the systemd user service ($SERVICE_NAME)." >&2
+        fi
+        rm -f -- "$tmp"
+    ' EXIT
+    command -v systemctl >/dev/null
+    step="install $SERVICE_PATH"
+    mkdir -p "$SYSTEMD_USER_DIR"
+    tmp=$(mktemp "$SERVICE_PATH.XXXXXX")
+    cat > "$tmp" <<'EOF'
 [Unit]
 Description=Expose Wayland socket inside Steam Snap XDG_RUNTIME_DIR
 After=graphical-session.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'mkdir -p -m 700 "%t/snap.steam" && ln -sfn "../\$\${WAYLAND_DISPLAY:-wayland-0}" "%t/snap.steam/\$\${WAYLAND_DISPLAY:-wayland-0}"'
+ExecStart=/bin/sh -c 'mkdir -p -m 700 "%t/snap.steam" && cd "%t/snap.steam" && { [ "$${WAYLAND_DISPLAY:-wayland-0}" -ef "../$${WAYLAND_DISPLAY:-wayland-0}" ] || ln -sT "../$${WAYLAND_DISPLAY:-wayland-0}" "$${WAYLAND_DISPLAY:-wayland-0}"; }'
 
 [Install]
 WantedBy=default.target
 EOF
-        systemctl --user daemon-reload >/dev/null 2>&1 || true
-        systemctl --user enable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
-    fi
-}
+    chmod 644 "$tmp"
+    install_owned_file "$SERVICE_PATH" "$tmp"
+    step="run systemctl --user daemon-reload"
+    systemctl --user daemon-reload
+    step="run systemctl --user enable --now $SERVICE_NAME"
+    systemctl --user enable --now "$SERVICE_NAME"
+    echo "Snap bridge service enabled for login."
+)
 
 ownership_conflict() {
     echo "Conflict: $1 ($2). Preserved; inspect the file and its Wayland backup/ownership record before retrying." >&2
@@ -402,6 +441,7 @@ case "$ACTION" in
             echo "To apply anyway (e.g. testing), run: fix-cs2-wayland --force"
             exit 0
         fi
+        trap 'if (( $? != 0 )); then echo "Setup incomplete; check the error above and retry --apply." >&2; fi' EXIT
         if is_steam_snap_installed; then
             install_snap_wayland_bridge
             for f in "${SLR_ENTRIES[@]:-}"; do
