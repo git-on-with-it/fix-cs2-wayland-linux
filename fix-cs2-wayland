@@ -1,17 +1,14 @@
 #!/usr/bin/env bash
-# fix-cs2-wayland — Universal Linux CS2 Wayland & Steam Snap Mouse Bug Fix
+# Native Wayland setup for Linux CS2 (stuck mouse workaround)
 #
-# Fixes:
-#   1. CS2 native Linux mouse stuck / tiny movement range under XWayland
-#      (ValveSoftware/csgo-osx-linux#4354, libsdl-org/SDL#16163) by switching
-#      CS2 to Wayland via Steam Launch Options (set manually).
-#   2. CS2 failing to launch with SDL_VIDEO_DRIVER=wayland on Ubuntu's Steam Snap
-#      because the Snap sets DISABLE_WAYLAND=1 and XDG_RUNTIME_DIR=/run/user/$UID/snap.steam
-#      without symlinking the host Wayland socket into snap.steam, so
-#      SteamLinuxRuntime_sniper (pressure-vessel) omits the socket from the container.
+# Default setup leaves cs2.sh and sniper unchanged. Set CS2 Launch Options
+# manually: SDL_VIDEO_DRIVER=wayland %command%
+# Reuse an existing %command%; keep game flags after it. To undo, remove
+# only your additions. --revert does not change Launch Options.
+# December's Steam Snap sessions used patched sniper; bridge alone unconfirmed.
 #
-# Requirements: bash, coreutils, awk, sed, cmp; python3 for diagnostics. No sudo/root.
-# Supported installs: native Steam, Ubuntu Steam Snap, Flatpak Steam, custom libraries.
+# Run as your normal user. Finish Steam updates and repairs before changes.
+# Requires Bash, coreutils, awk, grep, sed, cmp and Python 3; Snap uses user systemd.
 #
 # Usage:
 #   fix-cs2-wayland [--apply]    Guide stock setup; install socket bridge for Snap
@@ -27,13 +24,14 @@
 #   fix-cs2-wayland --version    Print script version
 #   fix-cs2-wayland --help       Show this help
 #
-# Migrating from v1.1.0: use CS2 Properties → Installed Files → Verify integrity
-# of game files for a current launcher, then run default setup. Never copy an
-# unverified backup over a Steam update. Review old Snap services manually.
+# Migrating from v1.1.0: verify CS2 files with Steam for a current launcher,
+# review old Snap resources manually, then repeat default setup. Never copy
+# unverified backups over updates. Check --status for socket and override;
+# an x11 launcher default alone does not determine the live backend.
 
 set -euo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0-rc.1"
 
 ACTION=""
 FORCE=0
@@ -76,6 +74,7 @@ SERVICE_PATH="${SYSTEMD_USER_DIR}/${SERVICE_NAME}"
 MARKER='WAYLAND_DISPLAY:-wayland-0'
 
 help() {
+    echo "fix-cs2-wayland v$VERSION"
     awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"
 }
 
@@ -821,7 +820,7 @@ launch_guidance() {
             echo "Legacy launcher still installed. To migrate, run --revert (also removes owned Snap fixes), then repeat setup."
         else
             echo "Possible v1.1.0 backup or Steam update: leave the backup untouched."
-            echo "For a current stock launcher use CS2 Properties → Installed Files → Verify integrity of game files."
+            echo "Verify integrity of game files for CS2 with Steam to obtain a current stock launcher."
             echo "Wait for Steam to finish, then check --status. Review any old Snap service manually."
         fi
     fi
@@ -829,7 +828,7 @@ launch_guidance() {
     if [[ $override == wayland ]]; then
         echo "Wayland override already configured; live verification pending."
     else
-        echo "Steam Library → Counter-Strike 2 → Properties → General → Launch Options"
+        echo "Set Launch Options for Counter-Strike 2 in Steam."
         echo "Pending manual setup: if empty, enter SDL_VIDEO_DRIVER=wayland %command%"
         echo "Keep existing flags after %command%. If already present, reuse %command% and add the assignment before it."
         echo "Replace a conflicting SDL_VIDEO_DRIVER value rather than adding a duplicate."
@@ -886,7 +885,7 @@ case "$ACTION" in
     apply)
         if ! is_wayland_session && [ "$FORCE" -ne 1 ]; then
             echo "No Wayland socket found at ${HOST_RUNTIME_DIR}/${WAYLAND_SOCK}."
-            echo "On a pure X11 session the CS2 bug does not apply; nothing was changed."
+            echo "Check your Wayland session; nothing was changed."
             echo "To apply anyway (e.g. testing), run: fix-cs2-wayland --force"
             exit 0
         fi
