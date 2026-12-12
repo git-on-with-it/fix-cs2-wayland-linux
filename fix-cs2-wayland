@@ -432,6 +432,36 @@ def wait_for_game(launch, packaging, root, build, log, offset, retry):
         time.sleep(1)
 
 
+def check_exit_status(fd):
+    # A pidfd signals death, not success. Steam normally owns the wait status.
+    if hasattr(os, "P_PIDFD"):
+        try:
+            result = os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            result = None
+        if result is not None:
+            if result.si_code != os.CLD_EXITED or result.si_status != 0:
+                sys.exit("CS2 crashed or exited abnormally; restart --test.")
+            return
+    print("CS2 exit status unavailable; confirm normal exit yourself.")
+
+
+def check_exit_logs(logs, pid):
+    for path, offset in logs.items():
+        if not path.exists():
+            continue
+        with path.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size >= offset:
+                stream.seek(offset)
+            for line in stream:
+                text = line.decode(errors="replace").lower()
+                if (re.search(rf"\b(?:cs2|appid[ :=]+730|{pid})\b", text)
+                        and re.search(r"segmentation fault|segfault|core dumped|crash(?:ed)?\b|"
+                                      r"abort(?:ed)?\b|killed|fatal error|sig(?:segv|abrt|kill|term)|"
+                                      r"(?:exit(?:ed)?(?: with)?(?: code| status)?|signal)[ :=]+-?[1-9]", text)):
+                    sys.exit("Steam log indicates a possible CS2 crash or abort; restart --test.")
+
+
 def test_launch(client, root, launcher, retry):
     game = launcher.parent
     if game_pid():
@@ -450,9 +480,10 @@ def test_launch(client, root, launcher, retry):
     build, _ = build_state(root)
     mode = launcher_runtime_fingerprint(client, launcher)
     log = client / "logs/console_log.txt"
-    offset = log.stat().st_size if log.exists() else 0
+    logs = {path: path.stat().st_size if path.exists() else 0
+            for path in (log, log.with_name("gameprocess_log.txt"))}
     launch = subprocess.Popen(steam + ["-applaunch", "730", *flags])
-    pid = wait_for_game(launch, packaging, root, build, log, offset, retry)
+    pid = wait_for_game(launch, packaging, root, build, log, logs[log], retry)
     if pid is None:
         return test_launch(client, root, launcher, retry=False)
 
@@ -479,6 +510,7 @@ def test_launch(client, root, launcher, retry):
             sys.exit("Steam wrapper still running; launch outcome unknown.")
         if not evidence or not evidence["verified"]:
             sys.exit("Early exit or Wayland not verified.")
+        check_exit_status(fd)
         # Steam can clear AppRunning a few seconds after the pidfd reports exit.
         settle = time.monotonic() + 10
         while (state := build_state(root)) == (build, INSTALLED | APP_RUNNING):
@@ -488,9 +520,25 @@ def test_launch(client, root, launcher, retry):
         if (evidence["build"] != build or state != (build, INSTALLED)
                 or launcher_runtime_fingerprint(client, launcher) != mode):
             sys.exit("Mode or build changed; restart --test.")
-        return evidence, mode
+        check_exit_logs(logs, pid)
+        return evidence, mode, logs, pid
     finally:
         os.close(fd)
+
+
+def confirm_round(terminal, number):
+    while True:
+        termios.tcflush(terminal.fileno(), termios.TCIFLUSH)
+        print("Dust II: did you intentionally quit normally (no crash or abort), with free "
+              "horizontal AND vertical movement both before and after Alt+Tab? "
+              f"Type {number} or yes {number} to confirm, no to stop: ", end="", flush=True)
+        line = terminal.readline()
+        answer = line.strip().lower()
+        if not line or answer in (b"n", b"no"):
+            sys.exit("Round not confirmed; restart --test.")
+        if answer in (str(number).encode(), f"yes {number}".encode()):
+            return
+        print(f"Invalid response; still confirming round {number}.")
 
 
 def mouse_test():
@@ -510,17 +558,14 @@ def mouse_test():
         for number in (1, 2):
             print(f"Run {number}/2: test both axes before and after switching windows. "
                   "Stay in Dust II for at least 90 seconds, then quit.", flush=True)
-            data, mode = test_launch(client, root, launcher, retry=number == 1)
+            data, mode, logs, pid = test_launch(client, root, launcher, retry=number == 1)
             key = (mode, data["driver"], data["sdl"], data["build"], data["sha256"])
             if previous and key != previous:
                 sys.exit("Mode, build or SDL changed; restart --test.")
             previous = key
             print("Verified Wayland, build {build}, SDL {sha256}".format(**data))
-            termios.tcflush(3, termios.TCIFLUSH)
-            print("Dust II: free horizontal AND vertical movement both before and after Alt+Tab? "
-                  f"Type yes {number} to confirm: ", end="", flush=True)
-            if terminal.readline().strip() != f"yes {number}".encode():
-                sys.exit("Movement not confirmed; restart --test.")
+            confirm_round(terminal, number)
+            check_exit_logs(logs, pid)
             if (build_state(root) != (data["build"], INSTALLED)
                     or launcher_runtime_fingerprint(client, launcher) != mode):
                 sys.exit("Mode or build changed; restart --test.")

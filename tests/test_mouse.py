@@ -129,8 +129,25 @@ class MouseTest(unittest.TestCase):
     def test_second_update_error_does_not_loop(self):
         self.assertEqual(self.failed("repeat").count("launch:"), 2)
 
-    def test_duplicate_vote_cannot_confirm_second_session(self):
-        self.assertEqual(self.failed("", "yes 1\nyes 1\n").count("Alt+Tab"), 2)
+    def test_known_bad_exit_after_verification_never_prompts(self):
+        for scenario in ("crash", "abort", "log_crash", "log_exit", "wrapper_failure"):
+            with self.subTest(scenario=scenario):
+                output = self.failed(scenario)
+                self.assertIn("90 seconds reached", output)
+                self.assertNotIn("Alt+Tab", output)
+
+    def test_round_digit_and_corrections_do_not_relaunch(self):
+        result = self.run_test("", "2\n\n1\nyes 1\nyes 2\n")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count("launch:"), 2)
+        self.assertIn("normal", result.stdout)
+        self.assertIn("intentionally", result.stdout)
+        self.assertIn("horizontal AND vertical", result.stdout)
+        self.assertIn("PASS", result.stdout)
+
+    def test_no_eof_and_duplicate_cannot_confirm(self):
+        for votes, launches in (("no\n1\n2\n", 1), ("", 1), ("yes 1\nyes 1\n", 2)):
+            self.assertEqual(self.failed("", votes).count("launch:"), launches)
 
     def test_early_exit_or_failed_live_check_never_prompts(self):
         self.assertNotIn("Alt+Tab", self.failed("early"))
@@ -202,11 +219,24 @@ def poll(read, write, error, timeout):
         manifest.write_text('"StateFlags" "4" "buildid" "2"')
     if clock >= (89 if scenario == "early" else 115 if scenario == "shader" else 95):
         active.unlink(missing_ok=True)
+        if scenario in ("log_crash", "log_exit"):
+            console.parent.mkdir(exist_ok=True)
+            if scenario == "log_crash":
+                console.write_text("cs2[425]: Segmentation fault (core dumped)")
+            else:
+                console.with_name("gameprocess_log.txt").write_text("AppID 730, PID 425, exit code 134")
         if scenario in ("settle", "stuck"):
             manifest.write_text('"StateFlags" "68" "buildid" "1"')
         return read, [], []
     return [], [], []
 select.select = poll
+def waitid(*args):
+    if scenario in ("crash", "abort"):
+        import types
+        return types.SimpleNamespace(si_code=os.CLD_DUMPED if scenario == "crash" else os.CLD_EXITED,
+                                     si_status=11 if scenario == "crash" else 1)
+    raise ChildProcessError
+os.waitid = waitid
 os.isatty = lambda fd: True
 termios.tcflush = lambda *args: None
 def stop(fd, sig):
@@ -252,7 +282,8 @@ def popen(args, **kw):
     if args[0] in ("pgrep", "ss"):
         return real_popen(args, **kw)
     process = run(args, **kw)
-    process.poll = lambda: None if scenario.startswith("wrapper") else process.returncode
+    process.poll = lambda: (2 if scenario == "wrapper_failure" and clock >= 95 else
+                            None if scenario in ("wrapper", "wrapper_game") else process.returncode)
     return process
 subprocess.Popen = popen
 """
