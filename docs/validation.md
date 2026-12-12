@@ -27,12 +27,13 @@ user-reported, not a latency or frame-pacing benchmark.
 
 ## Isolated evidence, 2026-12-12
 
-Local checks on integration base `d04e6fb` with the #8 CLI changes
-(`git hash-object fix-cs2-wayland`: `b4aa61aa61e887d7371ee7225b55b45b030ed1e4`).
+Local checks on `5f798eb` and again after merging integration at `efc313a`.
 Temporary libraries and a stub user service manager, no live Steam or game.
 
 - [x] `bash -n fix-cs2-wayland` and `python3 -B -m unittest discover -s tests`
-  passed (45 tests). `--version` and `--help` identify v1.2.0-rc.1.
+  passed (45 tests before merge, 51 after). `--version` and `--help`
+  identify v1.2.0-rc.1. The merged [launch fixtures](../tests/test_mouse.py)
+  cover Steam Snap exit 1 during handoff; live confirmation is pending.
 - [x] [Setup fixtures](../tests/test_apply.py): a simulated launcher reset
   survived default setup; existing options and VDF modification time stayed
   intact. An active repair blocked writes.
@@ -46,7 +47,7 @@ Temporary libraries and a stub user service manager, no live Steam or game.
 
 ## Final candidate checklist
 
-- [ ] Record the exact final commit and builds. Resolve the #6 Steam Snap
+- [ ] Record the exact final commit and builds. Verify the #6 Steam Snap
   handoff case (exit 1 despite a valid launch); a wrapper exit alone is
   not a game verdict. Repeat the isolated checks above on the final revision.
 - [ ] Complete [#5](sniper-comparison.md) and record the runtime decision.
