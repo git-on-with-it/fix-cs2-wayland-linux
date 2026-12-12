@@ -18,6 +18,15 @@ class MouseTest(unittest.TestCase):
         self.script.write_text(self.script.read_text().replace(
             "from pathlib import Path", "from pathlib import Path\n" + FIXTURES))
 
+    def snap(self):
+        root = self.home / "snap/steam/common/.local/share/Steam"
+        root.mkdir(parents=True)
+        apps = self.home / "steamapps"
+        apps.symlink_to(apps.rename(root / "steamapps"))
+        maps = self.home / "proc/425/maps"
+        maps.write_text(maps.read_text().replace(str(apps), str(root / "steamapps")))
+        self.env["STEAM_DIR"] = str(root)
+
     def run_test(self, scenario="", votes="yes 1\nyes 2\n"):
         self.env["SCENARIO"] = scenario
         return subprocess.run([self.script, "--test"], env=self.env, cwd=self.home, text=True,
@@ -38,6 +47,41 @@ class MouseTest(unittest.TestCase):
         self.assertEqual(result.stdout.count("launch: -applaunch 730 -insecure +map de_dust2"), 2)
         self.assertEqual(result.stdout.count("Alt+Tab"), 2)
         self.assertIn("PASS", result.stdout)
+
+    def test_snap_exit_one_precedes_owned_game_by_four_seconds(self):
+        self.snap()
+        result = self.run_test("delayed")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count("launch:"), 2)
+
+    def test_only_snap_exit_one_gets_grace(self):
+        self.assertIn("exit status 1", self.failed("delayed"))
+        self.snap()
+        self.assertIn("exit status 2", self.failed("fatal"))
+
+    def test_snap_failure_without_fresh_730_activity_stops_promptly(self):
+        self.snap()
+        self.write("snap/steam/common/.local/share/Steam/logs/console_log.txt",
+                   "GameAction [AppID 730,] LaunchApp failed with AppError_19 \n")
+        output = self.failed("silent")
+        self.assertIn("exit status 1", output)
+        self.assertEqual(output.count("launch:"), 1)
+
+    def test_snap_shader_processing_can_outlast_grace(self):
+        self.snap()
+        result = self.run_test("shader")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count("launch:"), 2)
+
+    def test_waits_for_app_running_to_clear_before_prompt(self):
+        result = self.run_test("settle")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count("Alt+Tab"), 2)
+
+    def test_stuck_app_running_never_prompts(self):
+        output = self.failed("stuck")
+        self.assertIn("still reports CS2 running", output)
+        self.assertNotIn("Alt+Tab", output)
 
     def failed(self, *args):
         result = self.run_test(*args)
@@ -74,6 +118,7 @@ class MouseTest(unittest.TestCase):
         self.assertNotIn("Alt+Tab", self.failed())
 
     def test_unrelated_offline_session_never_signalled(self):
+        self.snap()
         output = self.failed("unrelated")
         self.assertIn("Unrelated", output)
         self.assertNotIn("signal:", output)
@@ -96,10 +141,24 @@ active = Path("active")
 clock = 0
 requests = 0
 manifest = Path("steamapps/appmanifest_730.acf")
+console = Path(os.environ["STEAM_DIR"]) / "logs/console_log.txt"
 time.monotonic = lambda: clock
 def tick(seconds):
     global clock
     clock += seconds
+    if scenario == "settle" and clock == 98:
+        manifest.write_text('"StateFlags" "4" "buildid" "1"')
+    if scenario in ("delayed", "fatal", "unrelated") and clock == 4:
+        active.touch()
+    if scenario == "silent" and clock > 15:
+        sys.exit("exceeded launch grace")
+    if scenario in ("silent", "shader") and clock == 2:
+        console.parent.mkdir(exist_ok=True)
+        app = 730 if scenario == "shader" else 731
+        with console.open("a") as log:
+            print(f"GameAction [AppID {app}, ActionID 1] : LaunchApp changed task to ProcessingShaderCache", file=log)
+    if scenario == "shader" and clock == 20:
+        active.touch()
     if not active.exists() and scenario in ("update", "repeat"):
         if clock == 1:
             manifest.write_text(f'"StateFlags" "6" "buildid" "{requests+1}"')
@@ -117,8 +176,10 @@ def poll(read, write, error, timeout):
         Path("proc/meminfo").write_text(f"MemAvailable: {ram} kB\\nSwapTotal: {swap} kB\\nSwapFree: 0 kB\\n")
     if clock == 93 and scenario == "changed" and requests == 2:
         manifest.write_text('"StateFlags" "4" "buildid" "2"')
-    if clock >= (89 if scenario == "early" else 95):
+    if clock >= (89 if scenario == "early" else 115 if scenario == "shader" else 95):
         active.unlink(missing_ok=True)
+        if scenario in ("settle", "stuck"):
+            manifest.write_text('"StateFlags" "68" "buildid" "1"')
         return read, [], []
     return [], [], []
 select.select = poll
@@ -151,6 +212,12 @@ def run(args, **kw):
     if scenario == "unrelated":
         args = args[:-1]
     Path("proc/425/cmdline").write_bytes(b"cs2\\0" + b"\\0".join(os.fsencode(a) for a in args[3:]) + b"\\0")
+    if scenario in ("delayed", "silent", "shader", "fatal", "unrelated"):
+        active.unlink()
+        result = subprocess.CompletedProcess(args, 2 if scenario == "fatal" else 1)
+        if kw.get("check"):
+            result.check_returncode()
+        return result
     return subprocess.CompletedProcess(args, 0)
 subprocess.run = run
 """

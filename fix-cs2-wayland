@@ -369,11 +369,15 @@ def low_memory():
             values["SwapFree"] < min(1048576, values["SwapTotal"] / 4))
 
 
+INSTALLED = 4
+APP_RUNNING = 64
+
+
 def build_state(root):
     text = (root / "steamapps/appmanifest_730.acf").read_text()
     build, = re.findall(r'"buildid"\s+"([0-9]+)"', text)
     state, = re.findall(r'"StateFlags"\s+"([0-9]+)"', text)
-    return build, state == "4"
+    return build, int(state)
 
 
 def test_mode(game):
@@ -402,23 +406,39 @@ def test_launch(root, game, retry):
     log = root / "logs/console_log.txt"
     offset = log.stat().st_size if log.exists() else 0
     update = False
-    subprocess.run(steam + ["-applaunch", "730", *flags], check=True, timeout=30)
-    deadline = time.monotonic() + 1800
+    launch = subprocess.run(steam + ["-applaunch", "730", *flags], timeout=30)
+    provisional = packaging == "Snap" and launch.returncode == 1
+    if provisional:
+        print("Steam Snap exited 1; waiting up to 15 seconds for CS2 launch activity.", flush=True)
+    else:
+        launch.check_returncode()
+    requested = time.monotonic()
     while not (pid := game_pid()):
-        if time.monotonic() >= deadline:
+        elapsed = time.monotonic() - requested
+        if elapsed >= 1800:
             sys.exit("Timed out waiting for CS2.")
         if not update and log.exists():
             with log.open("rb") as stream:
                 stream.seek(offset)
-                update = any(b"GameAction [AppID 730," in line and
-                             b"LaunchApp failed with AppError_19 " in line for line in stream)
+                for line in stream:
+                    if b"GameAction [AppID 730," not in line:
+                        continue
+                    if b"LaunchApp failed with AppError_19 " in line:
+                        update = True
+                    elif not re.search(rb"LaunchApp changed task to (ProcessingShaderCache|UpdatingApp)\b", line):
+                        continue
+                    if provisional:
+                        print("Steam is updating CS2 or processing shaders; waiting for launch.", flush=True)
+                        provisional = False
         if update:
             if not retry:
                 sys.exit("Another Steam update required; restart --test.")
-            current, ready = build_state(root)
-            if ready and current != build:
+            current, state = build_state(root)
+            if state == INSTALLED and current != build:
                 print("Steam update complete; retrying once.", flush=True)
                 return test_launch(root, game, retry=False)
+        elif provisional and elapsed >= 15:
+            launch.check_returncode()
         time.sleep(1)
 
     fd = os.pidfd_open(pid)
@@ -440,7 +460,13 @@ def test_launch(root, game, retry):
                 print("90 seconds reached. Exit CS2 after testing movement.", flush=True)
         if not evidence or not evidence["verified"]:
             sys.exit("Early exit or Wayland not verified.")
-        if (evidence["build"] != build or build_state(root) != (build, True)
+        # Steam can clear AppRunning a few seconds after the pidfd reports exit.
+        settle = time.monotonic() + 10
+        while (state := build_state(root)) == (build, INSTALLED | APP_RUNNING):
+            if time.monotonic() >= settle:
+                sys.exit("Steam still reports CS2 running; restart --test once it clears.")
+            time.sleep(1)
+        if (evidence["build"] != build or state != (build, INSTALLED)
                 or test_mode(game) != mode):
             sys.exit("Mode or build changed; restart --test.")
         return evidence, mode
@@ -476,7 +502,7 @@ def mouse_test():
                   f"Type yes {number} to confirm: ", end="", flush=True)
             if terminal.readline().strip() != f"yes {number}".encode():
                 sys.exit("Movement not confirmed; restart --test.")
-            if build_state(root) != (data["build"], True) or test_mode(game) != mode:
+            if build_state(root) != (data["build"], INSTALLED) or test_mode(game) != mode:
                 sys.exit("Mode or build changed; restart --test.")
     print("PASS: two verified and confirmed Dust II sessions.")
 
