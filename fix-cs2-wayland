@@ -6,6 +6,8 @@
 # Reuse an existing %command%; keep game flags after it. To undo, remove
 # only your additions. --revert does not change Launch Options.
 # December's Steam Snap sessions used patched sniper; bridge alone unconfirmed.
+# Snap setup exits 2 if the runtime decision is pending. To opt in to the
+# baseline approach, close Steam and rerun setup with --patch-sniper.
 #
 # Run as your normal user. Finish Steam updates and repairs before changes.
 # Requires Bash, coreutils, awk, grep, sed, cmp and Python 3; Snap uses user systemd.
@@ -650,8 +652,10 @@ show_status() {
     echo "=== SteamLinuxRuntime_sniper entry points (${#SLR_ENTRIES[@]}) ==="
     for f in "${SLR_ENTRIES[@]:-}"; do
         [ -n "$f" ] || continue
-        if grep -q "$MARKER" "$f"; then
+        if known_bridge "$f"; then
             echo "  $f : patched"
+        elif grep -Fq "$MARKER" "$f"; then
+            echo "  $f : unrecognized bridge"
         else
             echo "  $f : unpatched"
         fi
@@ -681,29 +685,36 @@ patch_cs2_sh() (
     install_owned_file "$f" "$tmp" "$pin"
 )
 
-patch_slr_entry() (
-    local f="$1" tmp block pin
-    pin=$(source_pin "$f")
-    block=$(cat <<'EOF'
+bridge_block() {
+    cat <<'EOF'
 if [ -n "${XDG_RUNTIME_DIR-}" ] && [ -S "${XDG_RUNTIME_DIR}/../${WAYLAND_DISPLAY:-wayland-0}" ] && [ ! -e "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}" ]; then
     ln -sT "../${WAYLAND_DISPLAY:-wayland-0}" "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}"
 fi
 EOF
-    )
+}
+
+known_bridge() {
+    local block existing
+    block=$(bridge_block)
+    existing=$(grep -A3 -x 'set -eu' "$1" | tail -n +2) || return 1
+    [[ $existing == "$block" || $existing == "${block/ln -sT/ln -sfn}" ]] && sh -n "$1"
+}
+
+patch_slr_entry() (
+    local f="$1" tmp block pin
+    pin=$(source_pin "$f")
     if [[ $(grep -cx 'set -eu' "$f") != 1 ]]; then
         echo "Expected one 'set -eu' insertion point; inspect $f" >&2
         exit 1
     fi
     if grep -Fq "$MARKER" "$f"; then
-        local existing
-        existing=$(grep -A3 -x 'set -eu' "$f" | tail -n +2)
-        if [[ $existing != "$block" && $existing != "${block/ln -sT/ln -sfn}" ]]; then
+        if ! known_bridge "$f"; then
             echo "Unrecognized Wayland bridge; inspect $f" >&2
             exit 1
         fi
-        sh -n "$f"
-        exit
+        exit 0
     fi
+    block=$(bridge_block)
     tmp=$(mktemp "$f.XXXXXX")
     trap 'rm -f -- "$tmp"' EXIT
     awk -v block="$block" '{print} $0 == "set -eu" {print block}' "$f" > "$tmp"
@@ -1058,5 +1069,11 @@ case "$ACTION" in
             echo "Legacy launcher mode. Launch CS2 and run fix-cs2-wayland --verify."
         fi
         show_status
+        if (( SELECTED_SNAP )) && { (( ${#SLR_ENTRIES[@]} != 1 )) || ! known_bridge "${SLR_ENTRIES[0]}"; }; then
+            trap - EXIT
+            echo "Snap setup incomplete: runtime decision needed. No unique recognized sniper bridge." >&2
+            echo "For the December approach, close Steam and rerun setup with --patch-sniper. Bridge-only remains experimental." >&2
+            exit 2
+        fi
         ;;
 esac

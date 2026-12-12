@@ -14,7 +14,9 @@ uses `./fix-cs2-wayland` for setup, including the Snap socket bridge.
 Set CS2 Launch Options manually to `SDL_VIDEO_DRIVER=wayland %command%`
 if empty. Reuse an existing `%command%` and keep flags after it. Editing
 `cs2.sh` requires `--legacy`; the shared Snap runtime edit is a separate
-`--patch-sniper` fallback.
+`--patch-sniper` opt-in. Snap setup exits 2 when the runtime decision
+is pending. To follow the December approach, close Steam and rerun setup
+with that flag. Bridge-only remains experimental.
 
 If upgrading from v1.1.0, use Steam verification for a current launcher
 and review old Snap resources. Don't restore stale backups. `--revert`
@@ -24,6 +26,8 @@ manually.
 If launch fails, check the socket and Snap link with `--status`. An `x11`
 launcher default alone doesn't mean the override failed. Run `--verify`
 while playing and check both mouse axes before and after Alt+Tab.
+In `--test`, confirm each round (`1`, then `2`) only if both checks
+worked and you intentionally quit normally; enter `no` after a crash.
 DEB, Flatpak, Fedora and NVIDIA results are especially welcome. Please
 review `--report` output before sharing and describe stutters separately
 from mouse movement and average FPS.
