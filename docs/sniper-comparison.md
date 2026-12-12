@@ -10,8 +10,17 @@ launches.
 | Isolated socket | Stock | Present / absent | Resolves to host socket / stays absent |
 | Isolated socket | December patch and candidate patch | Present / absent | Resolves to host socket / creates link to host socket |
 | 2026-12-12 baseline | December patch | Service + link | Two monitored, manually confirmed sessions |
-| Candidate A | Patched | Fresh login required | 0/2 attempted |
-| Candidate B | Stock | Fresh login required | 0/2 attempted |
+| Pre-review A (`d29dced`) | December patch | Link created at login before Steam | 1 attempted, 106 s, verified; confirmation input rejected |
+| Final candidate A | Patched | Fresh login required | 0/2 attempted |
+| Final candidate B | Stock | Fresh login required | 0/2 attempted |
+
+On 2026-12-12, the service completed and the socket link was created at
+19:06:45, before Steam started at 19:10:57. The pre-review test ran from
+20:03:45 to 20:05:31 on the reference build below. The Snap wrapper returned
+1, but the nonce-matched game started, was monitored through exit and verified
+native Wayland with the bundled SDL hash below. The player reported normal
+movement after Alt+Tab. The terminal rejected `1` instead of `yes 1` and
+stopped before the second launch. This is diagnostic evidence, not a pass.
 
 Reproduce the candidate fixture from the repository root:
 `python3 -B -m unittest discover -s tests -k sniper_bridge_at_entry`.
