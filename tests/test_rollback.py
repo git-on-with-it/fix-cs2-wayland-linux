@@ -13,7 +13,7 @@ class Rollback(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
-        common = self.home / "steam/steamapps/common"
+        common = self.home / "snap/steam/common/.local/share/Steam/steamapps/common"
         self.launcher = common / "Counter-Strike Global Offensive/game/cs2.sh"
         self.runtime = common / "SteamLinuxRuntime_sniper/_v2-entry-point"
         for path in (self.launcher, self.runtime):

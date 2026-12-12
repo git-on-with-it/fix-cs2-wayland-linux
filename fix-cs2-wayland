@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # fix-cs2-wayland — Universal Linux CS2 Wayland & Steam Snap Mouse Bug Fix
-# Version: 1.0.0
 #
 # Fixes:
 #   1. CS2 native Linux mouse stuck / tiny movement range under XWayland
 #      (ValveSoftware/csgo-osx-linux#4354, libsdl-org/SDL#16163) by switching
-#      CS2's SDL_VIDEO_DRIVER default from x11 to wayland on Wayland sessions.
+#      CS2 to Wayland via Steam Launch Options (set manually).
 #   2. CS2 failing to launch with SDL_VIDEO_DRIVER=wayland on Ubuntu's Steam Snap
 #      because the Snap sets DISABLE_WAYLAND=1 and XDG_RUNTIME_DIR=/run/user/$UID/snap.steam
 #      without symlinking the host Wayland socket into snap.steam, so
@@ -15,13 +14,20 @@
 # Supported installs: native Steam, Ubuntu Steam Snap, Flatpak Steam, custom libraries.
 #
 # Usage:
-#   fix-cs2-wayland              Apply the fix (skips safely if not on Wayland)
+#   fix-cs2-wayland [--apply]    Guide stock setup; install socket bridge for Snap
+#   fix-cs2-wayland --legacy     Also patch cs2.sh instead of using Launch Options
+#   fix-cs2-wayland --patch-sniper  Also patch the shared Snap runtime (opt-in)
+#   STEAM_DIR=/path/to/Steam fix-cs2-wayland  Select one Steam installation
 #   fix-cs2-wayland --status     Show detected paths and current state
 #   fix-cs2-wayland --verify     Verify live CS2 Wayland evidence (pgrep, ss)
-#   fix-cs2-wayland --revert     Restore backups, remove service and symlink
+#   fix-cs2-wayland --revert     Restore verified patches and remove owned bridge
 #   fix-cs2-wayland --force      Apply even when no Wayland session is detected
 #   fix-cs2-wayland --version    Print script version
 #   fix-cs2-wayland --help       Show this help
+#
+# Migrating from v1.1.0: use CS2 Properties → Installed Files → Verify integrity
+# of game files for a current launcher, then run default setup. Never copy an
+# unverified backup over a Steam update. Review old Snap services manually.
 
 set -euo pipefail
 
@@ -29,6 +35,8 @@ VERSION="1.1.0"
 
 ACTION=""
 FORCE=0
+LEGACY=0
+PATCH_SNIPER=0
 for arg in "$@"; do
     case "$arg" in
         --apply|--status|--verify|--revert)
@@ -38,6 +46,8 @@ for arg in "$@"; do
             fi
             ACTION="${arg#--}" ;;
         --force)  FORCE=1 ;;
+        --legacy) LEGACY=1 ;;
+        --patch-sniper) PATCH_SNIPER=1 ;;
         -h|--help) ACTION="help" ;;
         --version) ACTION="version" ;;
         *)
@@ -47,6 +57,10 @@ for arg in "$@"; do
     esac
 done
 ACTION="${ACTION:-apply}"
+if (( LEGACY || PATCH_SNIPER )) && [[ $ACTION != apply ]]; then
+    echo "--legacy and --patch-sniper require setup (--apply)." >&2
+    exit 1
+fi
 
 UID_NUM="$(id -u)"
 WAYLAND_SOCK="${WAYLAND_DISPLAY:-wayland-0}"
@@ -87,23 +101,25 @@ is_steam_snap_installed() {
     [ -d "$HOME/snap/steam" ] || [ -d "/snap/steam" ]
 }
 
+SNAP_ROOT="$HOME/snap/steam/common/.local/share/Steam"
+STEAM_ROOTS=(
+    "$HOME/.local/share/Steam"
+    "$HOME/steam"
+    "$HOME/.steam/steam"
+    "$HOME/.steam/root"
+    "$SNAP_ROOT"
+    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
+)
+if [[ -n ${STEAM_DIR:-} ]]; then STEAM_ROOTS=("$STEAM_DIR"); fi
+
 discover_steam_libraries() {
-    local roots=(
-        "${STEAM_DIR:-}"
-        "$HOME/.local/share/Steam"
-        "$HOME/steam"
-        "$HOME/.steam/steam"
-        "$HOME/.steam/root"
-        "$HOME/snap/steam/common/.local/share/Steam"
-        "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
-    )
-    local seen=" "
+    local -A seen=()
     local r real vdf lib
-    for r in "${roots[@]}"; do
+    for r in "$@"; do
         [ -n "$r" ] && [ -d "$r" ] || continue
         real="$(readlink -f "$r" 2>/dev/null || printf '%s' "$r")"
-        case "$seen" in *" $real "*) continue ;; esac
-        seen="$seen$real "
+        [[ ! ${seen[$real]+yes} ]] || continue
+        seen[$real]=1
         printf '%s\n' "$real"
 
         vdf="$real/config/libraryfolders.vdf"
@@ -112,21 +128,48 @@ discover_steam_libraries() {
             while IFS= read -r lib; do
                 [ -n "$lib" ] && [ -d "$lib" ] || continue
                 real="$(readlink -f "$lib" 2>/dev/null || printf '%s' "$lib")"
-                case "$seen" in *" $real "*) continue ;; esac
-                seen="$seen$real "
+                [[ ! ${seen[$real]+yes} ]] || continue
+                seen[$real]=1
                 printf '%s\n' "$real"
             done < <(awk -F'"' '/"path"[[:space:]]*"/{print $4}' "$vdf" 2>/dev/null | sed 's#\\\\#/#g')
         fi
     done
 }
 
-mapfile -t STEAM_LIBS < <(discover_steam_libraries)
+LAUNCHER_PATH="steamapps/common/Counter-Strike Global Offensive/game/cs2.sh"
+SELECTED_SNAP=0
+# A secondary library belongs to the client listing it, even outside ~/snap.
+if [[ $ACTION == apply || $ACTION == revert ]]; then
+    selected=""
+    for root in "${STEAM_ROOTS[@]}"; do
+        [[ -d $root ]] || continue
+        root=$(readlink -f -- "$root")
+        [[ $root != "$selected" ]] || continue
+        mapfile -t candidates < <(discover_steam_libraries "$root")
+        for lib in "${candidates[@]}"; do
+            [[ -f $lib/$LAUNCHER_PATH ]] || continue
+            if [[ -n $selected ]]; then
+                echo "Multiple CS2 installations; select one with STEAM_DIR=/path/to/Steam." >&2
+                exit 1
+            fi
+            selected=$root
+            STEAM_LIBS=("${candidates[@]}")
+        done
+    done
+    if [[ -z $selected ]]; then
+        echo "No CS2 launcher found. Check STEAM_DIR=/path/to/Steam and finish Steam repairs." >&2
+        exit 1
+    fi
+    if [[ $selected -ef $SNAP_ROOT ]]; then SELECTED_SNAP=1; fi
+else
+    mapfile -t STEAM_LIBS < <(discover_steam_libraries "${STEAM_ROOTS[@]}")
+fi
 
 CS2_SCRIPTS=()
 SLR_ENTRIES=()
 for lib in "${STEAM_LIBS[@]:-}"; do
     [ -n "$lib" ] || continue
-    c="$lib/steamapps/common/Counter-Strike Global Offensive/game/cs2.sh"
+    c="$lib/$LAUNCHER_PATH"
     s="$lib/steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point"
     [ -f "$c" ] && CS2_SCRIPTS+=("$c")
     [ -f "$s" ] && SLR_ENTRIES+=("$s")
@@ -285,6 +328,8 @@ if action == "verify":
     if not result["verified"]:
         sys.exit("NOT VERIFIED: need one accessible CS2 process and consistent live Wayland evidence.")
     print("PASS: live CS2 Wayland connection verified")
+elif action == "override":
+    print(steam_override())
 elif action == "status":
     for path in launchers:
         print(f"  {path}\n    Launcher default : {launcher_default(path)}")
@@ -536,6 +581,7 @@ revert_all() {
             failed=1
         fi
     done
+    if (( ! SELECTED_SNAP )); then return "$failed"; fi
     for f in "$SERVICE_PATH" "$SNAP_RUNTIME_DIR/$WAYLAND_SOCK"; do
         [[ -e $f.wayland-owner || -L $f.wayland-owner ]] || continue
         if ! owns_resource "$f"; then
@@ -561,6 +607,64 @@ revert_all() {
     return "$failed"
 }
 
+launch_guidance() {
+    local override launcher=${CS2_SCRIPTS[0]}
+    if [[ -e $launcher.backup-before-wayland-fix || -e $launcher.wayland-owner ]]; then
+        if verified_patch "$launcher"; then
+            echo "Legacy launcher still installed. To migrate, run --revert (also removes owned Snap fixes), then repeat setup."
+        else
+            echo "Possible v1.1.0 backup or Steam update: leave the backup untouched."
+            echo "For a current stock launcher use CS2 Properties → Installed Files → Verify integrity of game files."
+            echo "Wait for Steam to finish, then check --status. Review any old Snap service manually."
+        fi
+    fi
+    override=$(diagnostics override)
+    if [[ $override == wayland ]]; then
+        echo "Wayland override already configured; live verification pending."
+    else
+        echo "Steam Library → Counter-Strike 2 → Properties → General → Launch Options"
+        echo "Pending manual setup: if empty, enter SDL_VIDEO_DRIVER=wayland %command%"
+        echo "Keep existing flags after %command%. If already present, reuse %command% and add the assignment before it."
+        echo "Replace a conflicting SDL_VIDEO_DRIVER value rather than adding a duplicate."
+    fi
+    echo "Launch CS2 and run fix-cs2-wayland --verify while playing."
+}
+
+remove_guidance() {
+    echo "In CS2 Launch Options: Remove only SDL_VIDEO_DRIVER=wayland and the %command% placeholder if you added it; keep your other flags."
+}
+
+check_steam_idle() {
+    local apps=$1 app=$2 manifest="$1/appmanifest_$2.acf"
+    # StateFlags 4 alone means fully installed, without an update/validation flag.
+    if [[ -d $apps/downloading/$app ]] ||
+        { [[ -e $manifest ]] && [[ $(awk -F'"' 'tolower($2)=="stateflags"{print $4}' "$manifest") != 4 ]]; }; then
+        echo "Steam app $app may be updating or under repair. Finish the repair/update and retry." >&2
+        return 1
+    fi
+}
+
+if [[ $ACTION == apply || $ACTION == revert ]]; then
+    if (( ${#CS2_SCRIPTS[@]} != 1 )); then
+        echo "Installation changed during detection; retry after Steam finishes." >&2
+        exit 1
+    fi
+    if (( PATCH_SNIPER && (! SELECTED_SNAP || ${#SLR_ENTRIES[@]} != 1) )); then
+        echo "--patch-sniper requires a selected Snap installation with exactly one sniper runtime." >&2
+        exit 1
+    fi
+    if (( ! SELECTED_SNAP )); then SLR_ENTRIES=(); fi
+    check_steam_idle "${CS2_SCRIPTS[0]%/common/*}" 730
+    if (( PATCH_SNIPER )) || [[ $ACTION == revert ]]; then
+        if (( ${#SLR_ENTRIES[@]} > 1 )); then
+            echo "Multiple sniper runtimes; cannot safely select one for rollback." >&2
+            exit 1
+        elif (( ${#SLR_ENTRIES[@]} == 1 )); then
+            check_steam_idle "${SLR_ENTRIES[0]%/common/*}" 1628350
+        fi
+    fi
+fi
+
 case "$ACTION" in
     verify)
         diagnostics verify
@@ -569,32 +673,32 @@ case "$ACTION" in
         show_status
         ;;
     revert)
+        remove_guidance
         revert_all
         ;;
     apply)
-        if [ "${#CS2_SCRIPTS[@]}" -eq 0 ]; then
-            echo "Error: no 'Counter-Strike Global Offensive/game/cs2.sh' found in any Steam library." >&2
-            echo "Override detection with: STEAM_DIR=/path/to/Steam fix-cs2-wayland" >&2
-            exit 1
-        fi
         if ! is_wayland_session && [ "$FORCE" -ne 1 ]; then
             echo "No Wayland socket found at ${HOST_RUNTIME_DIR}/${WAYLAND_SOCK}."
             echo "On a pure X11 session the CS2 bug does not apply; nothing was changed."
             echo "To apply anyway (e.g. testing), run: fix-cs2-wayland --force"
             exit 0
         fi
-        trap 'if (( $? != 0 )); then echo "Setup incomplete; check the error above and retry --apply." >&2; fi' EXIT
-        if is_steam_snap_installed; then
-            install_snap_wayland_bridge
-            for f in "${SLR_ENTRIES[@]:-}"; do
-                [ -n "$f" ] && patch_slr_entry "$f"
-            done
+        if (( ! LEGACY )); then
+            launch_guidance
+            remove_guidance
         fi
-        for f in "${CS2_SCRIPTS[@]:-}"; do
-            [ -n "$f" ] && patch_cs2_sh "$f"
-        done
-        echo "OK: CS2 Wayland fix applied."
-        echo
+        trap 'if (( $? != 0 )); then echo "Setup incomplete; check the error above and retry with the same options." >&2; fi' EXIT
+        if (( SELECTED_SNAP )); then
+            echo "The tested Snap setup also used a shared runtime patch (--patch-sniper). Bridge alone is unconfirmed pending A/B testing."
+            install_snap_wayland_bridge
+            if (( PATCH_SNIPER )); then
+                patch_slr_entry "${SLR_ENTRIES[0]}"
+            fi
+        fi
+        if (( LEGACY )); then
+            patch_cs2_sh "${CS2_SCRIPTS[0]}"
+            echo "Legacy launcher mode. Launch CS2 and run fix-cs2-wayland --verify."
+        fi
         show_status
         ;;
 esac
