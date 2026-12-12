@@ -16,7 +16,8 @@ class Diagnostics(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         # Substitute procfs only in the disposable script; production always reads /proc.
-        self.script = self.write("fix", SCRIPT.read_text().replace('Path("/proc")', 'Path("proc")'), 0o755)
+        source = SCRIPT.read_text().replace('Path("/proc")', 'Path("proc")')
+        self.script = self.write("fix", source.replace('Path("/sys/class/drm")', 'Path("drm")'), 0o755)
         self.write("pgrep", "#!/bin/sh\necho 425\n", 0o755)
         self.write("ss", "#!/bin/sh\ncat sockets\n", 0o755)
         self.env = dict(HOME=tmp.name, XDG_RUNTIME_DIR=tmp.name, WAYLAND_DISPLAY="wayland-1",
@@ -111,8 +112,57 @@ u_str ESTAB 0 0 {self.home}/wayland-1 300 * 200 users:(("compositor",pid=5,fd=6)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("Mapped SDL (runtime)", result.stdout)
 
+    def test_report_only_exports_shareable_evidence(self):
+        self.running()
+        self.env.update(USER="private-name", HOSTNAME="private-host", XDG_SESSION_TYPE="wayland")
+        self.profile(76561198012345678)
+        self.write(self.game / "csgo/cfg/autoexec.cfg", "private-config")
+        self.write("console.log", "private-log")
+        result = self.cli("--report")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        observed, manual = result.stdout.split("## User-reported")
+        for value in ("## Observed", "27215354", "driver: wayland", "compositor: connected",
+                      "SDL: bundled", hashlib.sha256(b"3.5.0-HEAD").hexdigest(),
+                      "verified: yes", "Session: wayland"):
+            self.assertIn(value, observed)
+        for label in ("FPS", "Refresh rate", "VRR", "VSync", "Alt+Tab symptoms"):
+            self.assertIn(f"{label}: unknown", manual)
+        for private in (str(self.home), "private", "76561198012345678", "425", "secret", "PRIVATE"):
+            self.assertNotIn(private, result.stdout)
+
+    def test_report_matches_live_library_and_filters_device_data(self):
+        del self.env["STEAM_DIR"]  # Discover both clients instead of selecting the fixture root.
+        self.write("steam/steamapps/common/Counter-Strike Global Offensive/game/cs2.sh", "")
+        root = self.home / "snap/steam/common/.local/share/Steam"
+        self.game = root / "steamapps/common/Counter-Strike Global Offensive/game"
+        self.write(self.game / "cs2.sh", "")
+        self.running()
+        self.write(root / "steamapps/appmanifest_730.acf", '"buildid" "27215354"')
+        self.write("drm/card0/device/vendor", "0x1002\n")
+        self.write("drm/card0/device/device", "0x73bf\n")
+        self.write("drm/card1/device/vendor", "0x8086\n")
+        self.write("drm/card1/device/device", "0x1234\nprivate-host")
+        self.env["XDG_SESSION_TYPE"] = "wayland\nprivate-name"
+        result = self.cli("--report")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Steam packaging: Snap", result.stdout)
+        self.assertIn("GPU PCI IDs: 1002:73bf", result.stdout)
+        self.assertIn("Session: unknown", result.stdout)
+        self.assertNotIn("private", result.stdout)
+
+    def test_report_without_game_does_not_infer_backend_or_packaging(self):
+        self.write("pgrep", "#!/bin/sh\necho private-host >&2\nexit 1\n", 0o755)
+        result = self.cli("--report")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for field in ("Requested SDL driver", "Wayland compositor", "Mapped SDL", "SDL SHA-256",
+                      "Steam packaging", "GPU PCI IDs", "Session"):
+            self.assertIn(f"{field}: unknown", result.stdout)
+        self.assertIn("verified: no", result.stdout)
+        self.assertNotIn("private-host", result.stdout)
+
     def test_read_only_actions_cannot_be_combined_with_mutation(self):
-        for args in (("--apply", "--status"), ("--verify", "--revert"), ("--status", "--verify")):
+        for args in (("--apply", "--status"), ("--verify", "--revert"), ("--status", "--verify"),
+                     ("--report", "--apply"), ("--revert", "--report")):
             with self.subTest(args=args):
                 result = self.cli(*args)
                 self.assertNotEqual(result.returncode, 0)
