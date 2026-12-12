@@ -1,198 +1,117 @@
 # fix-cs2-wayland
 
-This script fixes two related CS2 (Counter-Strike 2, native Linux) bugs on
-Wayland desktops. It is for the Ubuntu Steam Snap in particular. It also works
-with other Steam installs. It does not need root. It does not need Python.
+**v1.2.0-rc.1** helps Linux players try native Wayland when the CS2 mouse
+barely moves under XWayland. Default setup keeps Valve's launcher and shared
+runtime intact. **You set the CS2 launch option yourself.**
 
-Version: **v1.1.0**. Run `fix-cs2-wayland --version` to print it.
+Two December sessions worked on Ubuntu Steam Snap with **patched** sniper.
+The bridge alone and the release candidate still need live validation.
+See the [release notes and validation matrix](docs/validation.md).
 
-## Background
+## Set up from this checkout
 
-The author installed Ubuntu with the Steam Snap and GNOME Wayland. CS2 showed
-the stuck-mouse bug in the first session. A search found no working fix. The
-common suggestions did not fix the mouse, or CS2 did not start on the Snap.
-The author then inspected the running game container and the Steam Linux
-Runtime. The inspection showed the root cause. This script is the result.
+Use your normal desktop account in a Wayland session. You need Bash, GNU
+coreutils, awk, grep, sed, cmp and Python 3. Live checks use `pgrep`, `ss`
+and access to `/proc`. Steam Snap setup also needs a systemd user manager.
 
-## Symptoms it fixes
+1. Finish any Steam updates or repairs and exit CS2 and Steam. If upgrading,
+   read [Migration and rollback](#migration-and-rollback) first.
+2. From the repository directory, run:
 
-**1. The mouse does not move in CS2.** It stays near the screen center.
-Only a few millimeters of movement remain. The problem is random at each
-start.
+   ```sh
+   ./fix-cs2-wayland --version
+   ./fix-cs2-wayland --status
+   ./fix-cs2-wayland
+   ```
 
-- Root cause 1: `game/cs2.sh` sets `SDL_VIDEO_DRIVER=x11`.
-- On a Wayland desktop, this runs CS2 in XWayland.
-- The SDL3 library inside CS2 has an XInput2 bug in XWayland.
-- See [ValveSoftware/csgo-osx-linux#4354](https://github.com/ValveSoftware/csgo-osx-linux/issues/4354)
-  and [libsdl-org/SDL#16163](https://github.com/libsdl-org/SDL/issues/16163).
+   The last command is `--apply`. With multiple installations, prefix each
+   command with `STEAM_DIR=/path/to/Steam` pointing to the **client root**
+   that lists the intended library. Setup needs one CS2 installation.
+   On Snap it links the session socket into `snap.steam` and attempts to
+   enable `steam-snap-wayland.service` for login.
+3. Start Steam. Save your existing CS2 Launch Options. If empty, enter:
 
-**2. CS2 does not start after you set `SDL_VIDEO_DRIVER=wayland`.** This
-happens on the Ubuntu Steam Snap only.
+   ```text
+   SDL_VIDEO_DRIVER=wayland %command%
+   ```
 
-- Root cause 2: the Snap sets `DISABLE_WAYLAND=1`.
-- The Snap sets `XDG_RUNTIME_DIR=/run/user/$UID/snap.steam`.
-- It does not put the real Wayland socket in that directory.
-- The container runtime (`SteamLinuxRuntime_sniper`, pressure-vessel) then
-  does not mount the socket into the game container.
-- CS2 cannot connect to Wayland. It exits at start.
+   Keep game flags after `%command%`. For example, `-novid` becomes
+   `SDL_VIDEO_DRIVER=wayland %command% -novid`. If `%command%` already
+   exists, reuse it and put the assignment before it. Preserve wrappers;
+   replace a conflicting driver assignment rather than adding a second one.
+   The script does not write Steam profiles.
+4. Launch CS2 normally. While it runs, use `./fix-cs2-wayland --verify`.
+   Check the requested driver, compositor connection, build and mapped SDL
+   source and SHA-256. A stock `x11` default in `--status` can coexist with
+   a working override. Neither a menu label nor an SDL version proves the
+   live backend or mouse behavior.
 
-## See the bug
+### Optional setup flags
 
-Video clip and screenshots by
-[u/Pretty_Library_2373](https://www.reddit.com/user/Pretty_Library_2373/).
-This repo uses them with credit. If you are the author and do not want them
-here, open an issue. They will be removed.
+- `--legacy` edits a recognized `game/cs2.sh` instead of guiding you through
+  Launch Options. Steam updates can replace this edit.
+- `--patch-sniper` adds a socket-link fallback to the **shared**
+  `SteamLinuxRuntime_sniper/_v2-entry-point` for a selected Snap installation
+  with one runtime. Other games can use that runtime. This is independent
+  of `--legacy`; see the [open comparison](docs/sniper-comparison.md).
+- `--force` skips the setup socket check. It cannot provide a compositor or
+  bypass the Steam repair checks. See `./fix-cs2-wayland --help`.
 
-GIF of the bug, 12 seconds, from the original video:
+## Migration and rollback
 
-![Stuck mouse demonstration](docs/media/mouse-bug-stuck.gif)
+- **v1.1.0:** If the launcher was edited, use Steam's file verification
+  for CS2 to obtain the current stock launcher. Wait for completion.
+  Review old Snap services, links and runtime edits separately. A
+  `.backup-before-wayland-fix` alone does not establish ownership or
+  freshness. Never copy it over an update. Resolve conflicts before
+  running default setup; keep a known working sniper setup while the
+  comparison is open.
+- **Undo manual options:** remove only `SDL_VIDEO_DRIVER=wayland` and
+  `%command%` if you added them. Restore any value you replaced.
+- **Undo script changes:** with Steam idle and closed, run
+  `./fix-cs2-wayland --revert`. This also removes owned Snap resources.
+  Restore requires an unchanged owned patch and verified backup. A conflict
+  can leave a partial rollback: inspect each message and `--status`, keep
+  changed files, and use Steam verification for current stock files.
+  To switch from a verified legacy edit, revert first, then repeat default
+  setup, including any needed Snap fallback.
 
-Full clip, 84 seconds, with sound:
-[`docs/media/mouse-bug-linux-native.mp4`](docs/media/mouse-bug-linux-native.mp4).
-You can also watch it in the original Reddit thread (see below).
+## If it doesn't work
 
-The line in `game/cs2.sh` that forces X11:
+- **No launch:** check `--status` for a host socket and, on Snap, a
+  connected link. A session-only bridge can work even if enable failed.
+  Check `systemctl --user status steam-snap-wayland.service`, resolve the
+  error and retry setup. A oneshot can be inactive after success. Check
+  login enablement and the link again after a fresh login, before Steam.
+- **Unknown override or verification:** check the intended Steam profile
+  yourself. Run `--verify` with one accessible CS2 process. Missing evidence
+  is not a pass. After an update, recheck the build and mapped SDL.
+- **Mouse still sticks:** test horizontal and vertical motion before and
+  after Alt+Tab. For a monitored pair, leave Steam open, exit CS2 and run
+  `./fix-cs2-wayland --test` in a terminal (Python 3.9+ with Linux pidfd
+  support). It requests two offline Dust II starts with temporary
+  `-insecure +map de_dust2` arguments. Never save those in Launch Options.
+  Stay in each run for at least 90 seconds, quit after the live check and
+  confirm each result separately. Monitoring continues through exit.
+  The test reserves 3 GiB available memory and 25% of swap free (capped
+  at 1 GiB; none on swapless hosts). These are abort thresholds, not game
+  requirements. On abort check that CS2 closed; restart the pair after
+  resolving the problem.
 
-![cs2.sh snippet](docs/media/cs2sh-snippet.png)
+## Community reports
 
-Original report, r/cs2, May 14 2026:
+[Valve issue #4354](https://github.com/ValveSoftware/csgo-osx-linux/issues/4354)
+and [SDL issue #16163](https://github.com/libsdl-org/SDL/issues/16163)
+provide background. The following demonstration is from
+[u/Pretty_Library_2373's report](https://www.reddit.com/r/cs2/comments/1td29d6/mouse_bug_linux_native/),
+not a candidate test. [Full clip](docs/media/mouse-bug-linux-native.mp4)
+and [original post](docs/media/original-post-screenshot.png). Available for
+removal on the author's request.
 
-- Thread: <https://www.reddit.com/r/cs2/comments/1td29d6/mouse_bug_linux_native/>
-- Video: <https://v.redd.it/tnzdwqp6i41h1>
-- Full post screenshot: [`docs/media/original-post-screenshot.png`](docs/media/original-post-screenshot.png)
+![CS2 mouse stuck near the center](docs/media/mouse-bug-stuck.gif)
 
-## Upstream fix status (checked 2026-11-01)
-
-| Layer | Status |
-|---|---|
-| SDL bug ([libsdl-org/SDL#16163](https://github.com/libsdl-org/SDL/issues/16163)) | **Fixed.** PR [#16267](https://github.com/libsdl-org/SDL/pull/16267), merged 2026-09-10. Shipped in SDL 3.4.18. |
-| Steam Linux Runtime sniper ([steam-runtime#857](https://github.com/ValveSoftware/steam-runtime/issues/857)) | **Closed** 2026-10-23. Runtime 3.0.20261021 ships `libSDL3.so.0.4.18`. |
-| CS2 ([csgo-osx-linux#4354](https://github.com/ValveSoftware/csgo-osx-linux/issues/4354)) | **Open.** Reports continued in November 2026. |
-
-Why is CS2 still affected? CS2 does not use the SDL from the runtime. It
-uses its own copy: `game/bin/linuxsteamrt64/libSDL3.so.0`. This copy is from
-a `3.5.0-HEAD` build. Thus the runtime fix does not reach CS2. This is why
-reports continue after #857 closed. This script uses the Wayland path
-instead. The bug does not exist on that path.
-
-## What the script does
-
-- Sets `SDL_VIDEO_DRIVER=wayland` in `game/cs2.sh`. It does this only on
-  Wayland sessions.
-- Creates `$XDG_RUNTIME_DIR/snap.steam/$WAYLAND_DISPLAY -> ../$WAYLAND_DISPLAY`.
-- Installs a small user systemd unit. The symlink is rebuilt at each login.
-- Patches `SteamLinuxRuntime_sniper/_v2-entry-point`. The entry point then
-  creates the symlink before the container starts.
-- Saves a `.backup-before-wayland-fix` copy next to every file it changes.
-- You can run it again at any time. It also repairs the files after a CS2 or
-  Steam Runtime update.
-
-## Display mode: fullscreen vs borderless
-
-The script does not change CS2 display settings. It only changes the graphics
-driver. The config file is
-`~/…/userdata/<UID>/730/local/cfg/cs2_video.txt`. The author uses borderless
-mode: `fullscreen=0`, `nowindowborder=1`.
-
-Note: borderless fills the whole screen. It looks like true fullscreen, but
-it is not. Check your `cs2_video.txt` to know your mode:
-
-- `setting.fullscreen "0"` + `setting.nowindowborder "1"` = borderless.
-- `setting.fullscreen "1"` = true fullscreen.
-
-Change the mode in the game menu only (Settings → Video). CS2 writes the
-config file again at each start. Manual edits do not stay.
-
-Before the fix, true fullscreen failed on this machine:
-
-- Sometimes input lag or the stuck mouse occurred.
-- Sometimes the GNOME top bar stayed over the game.
-- Sometimes CS2 changed back to borderless at the next start.
-
-Important: all these tests ran on X11/XWayland, not on Wayland. After the
-fix, CS2 runs on Wayland here. The result is different:
-
-- On Wayland, the CS2 video menu offers only `Windowed` and
-  `Fullscreen Windowed`. Plain `Fullscreen` is not in the list anymore.
-- Reason: the SDL Wayland backend does not give CS2 an exclusive fullscreen
-  mode. On Wayland, borderless is the normal fullscreen path. The
-  compositor manages it directly.
-- Thus the old fullscreen problems do not apply on Wayland. Borderless is
-  the mode to use here. The author tested it on 2026-11-01:
-  no input lag, no stuck mouse.
-
-**Community test (voluntary).** If you had the fullscreen lag symptom, and
-you applied this fix:
-
-1. Open Settings → Video in CS2. Select true Fullscreen.
-2. Play one round. Compare the input lag with borderless mode.
-3. Post your result on the [issue thread](https://github.com/ValveSoftware/csgo-osx-linux/issues/4354).
-
-Every result helps: better, same, or worse. Write down your `cs2_video.txt`
-values before the test.
-
-Update 2026-11-01, author test: on Wayland, plain `Fullscreen` is not in the
-CS2 menu at all. Only `Windowed` and `Fullscreen Windowed` are offered.
-`Fullscreen Windowed` works with no input lag and no stuck mouse. If your
-menu still shows plain `Fullscreen`, you are still running on XWayland —
-check `fix-cs2-wayland --status`.
-
-## Install
-
-```bash
-mkdir -p ~/.local/bin
-cp fix-cs2-wayland ~/.local/bin/
-chmod +x ~/.local/bin/fix-cs2-wayland   # adjust PATH if needed
-```
-
-## Usage
-
-```bash
-fix-cs2-wayland            # apply (default); skips pure X11 sessions safely
-fix-cs2-wayland --status   # show detection and state; changes nothing
-fix-cs2-wayland --revert   # restore all backups; remove service and symlink
-fix-cs2-wayland --force    # apply without a detected Wayland session
-STEAM_DIR=/games/Steam fix-cs2-wayland   # set the Steam library location
-```
-
-## Supported setups
-
-| Install         | Detected via                                   | Notes                                  |
-|-----------------|------------------------------------------------|----------------------------------------|
-| Native (deb/rpm)| `~/.local/share/Steam`, `~/.steam/steam`       | Snap bridge is not installed          |
-| Ubuntu Snap     | `~/snap/steam/common/.local/share/Steam`       | Bridge + service + entry-point patch  |
-| Flatpak         | `~/.var/app/com.valvesoftware.Steam/...`       | Snap bridge is not installed          |
-| Custom libraries| `libraryfolders.vdf` or `STEAM_DIR`            | The script scans all libraries        |
-
-## Troubleshooting
-
-- The mouse is still stuck? Stop CS2 and Steam fully. Start Steam again.
-  Run `fix-cs2-wayland --status`. Verify:
-  `cs2.sh` shows `SDL_VIDEO_DRIVER=wayland`, and the entry point shows
-  `patched`.
-- CS2 crashes on Wayland after an update? Run `fix-cs2-wayland --revert`.
-  This restores the original files. The mouse bug returns with them.
-- Other start failures? Start CS2 from a terminal
-  (Steam → "Launch in a terminal"). The SDL Wayland backend needs a running
-  Wayland compositor (GNOME, KDE, Sway, and others).
-
-## Feedback
-
-- It works? Write a comment on the
-  [issue thread](https://github.com/ValveSoftware/csgo-osx-linux/issues/4354)
-  and in the
-  [Reddit thread](https://www.reddit.com/r/cs2/comments/1td29d6/mouse_bug_linux_native/).
-  Valve needs the number of affected players.
-- It does not work? Open an issue here. Include the output of
-  `fix-cs2-wayland --status`.
-
-## Tested on
-
-- Ubuntu 26.10, GNOME Wayland (`XDG_SESSION_TYPE=wayland`)
-- Steam Snap 1.0.0.87 (core24), SteamLinuxRuntime_sniper 3.0.20261021.x
-- CS2 native Linux client with its own `libSDL3.so.0` (`3.5.0-HEAD`, 2026-10)
-- AMD RADV (GFX11). NVIDIA and other GPU reports are welcome.
-
-## License
+DEB, Flatpak, Fedora and NVIDIA results are welcome, including failures.
+Use `./fix-cs2-wayland --report` while playing and review the
+[local report](docs/report.md) before sharing. Avoid raw logs and paths.
 
 MIT. See [LICENSE](LICENSE).
