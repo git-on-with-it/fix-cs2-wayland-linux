@@ -101,8 +101,14 @@ and access to `/proc`. Steam Snap setup also needs a systemd user manager.
    Flatpak) with a single owner for the selected game library. It requests
    two offline Dust II starts with temporary
   `-insecure +map de_dust2` arguments. Never save those in Launch Options.
-  Stay in each run for at least 90 seconds, quit after the live check and
-   confirm each result separately. Enter `1` or `yes 1` for the first
+  **Keep playing until READY.** Each identified CS2 session starts its own
+  `01:30` countdown. It updates one terminal line on stderr, so
+  `./fix-cs2-wayland --test | tee mouse.log` records milestones without
+  every tick. At 90 seconds the script checks Wayland live. Only success
+  prints READY and requests a critical desktop notification via `notify-send`
+  if available. If you see no notification, check the terminal.
+  Once READY and done testing, quit with Alt+F4 and **wait for the prompt**.
+  Enter `1` or `yes 1` for the first
    round and `2` or `yes 2` for the second **only** after a normal,
    intentional quit and free movement on both axes before and after Alt+Tab.
    Typos repeat the prompt; `no` or EOF stops the pair. Steam usually owns
