@@ -1,18 +1,14 @@
 import os
 from pathlib import Path
 import subprocess
-import tempfile
 import unittest
 
+from fixtures import Sandbox, SCRIPT
 
-SCRIPT = Path(__file__).resolve().parents[1] / "fix-cs2-wayland"
 
-
-class Rollback(unittest.TestCase):
+class Rollback(Sandbox, unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name)
+        super().setUp()
         common = self.home / "snap/steam/common/.local/share/Steam/steamapps/common"
         self.launcher = common / "Counter-Strike Global Offensive/game/cs2.sh"
         self.runtime = common / "SteamLinuxRuntime_sniper/_v2-entry-point"
@@ -20,16 +16,10 @@ class Rollback(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.write_text("#!/bin/sh\nset -eu\nexport SDL_VIDEO_DRIVER=x11\n")
             path.chmod(0o751)
-        self.env = dict(HOME=tmp.name, XDG_RUNTIME_DIR=tmp.name,
-                        PATH=f"{tmp.name}:/usr/bin:/bin")
         self.service = self.home / ".config/systemd/user/steam-snap-wayland.service"
         self.link = self.home / "snap.steam/wayland-0"
         self.service.parent.mkdir(parents=True)
         self.link.parent.mkdir()
-        for name, body in (("id", "echo 1000"), ("systemctl", 'echo "$@" >> "$HOME/calls"')):
-            stub = self.home / name
-            stub.write_text("#!/bin/sh\n" + body + "\n")
-            stub.chmod(0o755)
 
     def shell(self, action, success=True, race=False):
         functions, dispatch, _ = SCRIPT.read_text().partition('\ncase "$ACTION" in')
@@ -137,9 +127,7 @@ done
 
     def test_interruption_before_atomic_replace_preserves_original(self):
         original = self.launcher.read_bytes()
-        interpreter = self.home / "python3"
-        interpreter.write_text("#!/bin/sh\nexit 1\n")
-        interpreter.chmod(0o755)
+        interpreter = self.stub("python3", "exit 1")
         self.shell('patch_cs2_sh "${CS2_SCRIPTS[0]}"',
                    success=False)
         interpreter.unlink()

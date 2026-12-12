@@ -1,35 +1,27 @@
 import hashlib
 import os
-from pathlib import Path
 import socket
 import subprocess
-import tempfile
 import unittest
 
+from fixtures import Sandbox, SCRIPT
 
-SCRIPT = Path(__file__).resolve().parents[1] / "fix-cs2-wayland"
 
-
-class Diagnostics(unittest.TestCase):
+class GameFixture(Sandbox):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name)
+        super().setUp()
         # Substitute procfs only in the disposable script; production always reads /proc.
         source = SCRIPT.read_text().replace('Path("/proc")', 'Path("proc")')
         self.script = self.write("fix", source.replace('Path("/sys/class/drm")', 'Path("drm")'), 0o755)
-        self.write("pgrep", "#!/bin/sh\necho 425\n", 0o755)
-        self.write("ss", "#!/bin/sh\ncat sockets\n", 0o755)
-        self.env = dict(HOME=tmp.name, XDG_RUNTIME_DIR=tmp.name, WAYLAND_DISPLAY="wayland-1",
-                        PATH=f"{tmp.name}:/usr/bin:/bin", STEAM_DIR=tmp.name)
-        self.write("id", "#!/bin/sh\necho 1000\n", 0o755)
-        self.write("systemctl", """#!/bin/sh
-case "$2" in
+        self.stub("pgrep", "echo 425")
+        self.stub("ss", "cat sockets")
+        self.env.update(WAYLAND_DISPLAY="wayland-1", STEAM_DIR=str(self.home))
+        self.stub("systemctl", """case "$2" in
     is-enabled) echo enabled ;;
     is-active) echo inactive; exit 3 ;;
     *) touch "$HOME/unexpected"; exit 1 ;;
 esac
-""", 0o755)
+""")
         self.write(".config/systemd/user/steam-snap-wayland.service", "Type=oneshot")
         (self.home / "snap/steam").mkdir(parents=True)
         (self.home / "snap.steam").mkdir()
@@ -41,13 +33,6 @@ esac
         self.write(self.game / "cs2.sh", 'export SDL_VIDEO_DRIVER="x11"\n')
         self.profile(123)
 
-    def write(self, name, data, mode=0o644):
-        path = self.home / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(data)
-        path.chmod(mode)
-        return path
-
     def profile(self, account):
         self.write(f"userdata/{account}/config/localconfig.vdf", """
 "UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" {
@@ -56,6 +41,24 @@ esac
 } } } } }
 """)
 
+    def running(self, runtime=False):
+        self.write("steamapps/appmanifest_730.acf", '"buildid" "27215354"')
+        binary = self.game / "bin/linuxsteamrt64"
+        exe = self.write(binary / "cs2", "game", 0o755)
+        self.write("proc/425/environ", "SDL_VIDEO_DRIVER=wayland\0PRIVATE=secret\0")
+        (self.home / "proc/425/exe").symlink_to(exe)
+        folder = self.home / "steamapps/common/SteamLinuxRuntime_sniper/sniper_platform_1/files/lib"
+        lib = self.write((folder if runtime else binary) / "libSDL3.so.0", "3.5.0-HEAD")
+        stat = lib.stat()
+        dev = f"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}"
+        self.write("proc/425/maps", f"100-200 r-xp 0 {dev} {stat.st_ino} {lib}\n")
+        self.write("sockets", f"""u_str ESTAB 0 0 * 200 * 300 users:(("cs2",pid=425,fd=4))
+u_str ESTAB 0 0 {self.home}/wayland-1 300 * 200 users:(("compositor",pid=5,fd=6))
+""")
+        return lib
+
+
+class Diagnostics(GameFixture, unittest.TestCase):
     def cli(self, *args):
         def snapshot():
             return {p: p.lstat().st_mtime_ns for p in self.home.rglob("*")}
@@ -80,22 +83,6 @@ esac
         result = self.cli("--status")
         self.assertRegex(result.stdout, "Steam override.*unknown.*ambiguous")
         self.assertNotIn("userdata/", result.stdout)
-
-    def running(self, runtime=False):
-        self.write("steamapps/appmanifest_730.acf", '"buildid" "27215354"')
-        binary = self.game / "bin/linuxsteamrt64"
-        exe = self.write(binary / "cs2", "game", 0o755)
-        self.write("proc/425/environ", "SDL_VIDEO_DRIVER=wayland\0PRIVATE=secret\0")
-        (self.home / "proc/425/exe").symlink_to(exe)
-        folder = self.home / "steamapps/common/SteamLinuxRuntime_sniper/sniper_platform_1/files/lib"
-        lib = self.write((folder if runtime else binary) / "libSDL3.so.0", "3.5.0-HEAD")
-        stat = lib.stat()
-        dev = f"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}"
-        self.write("proc/425/maps", f"100-200 r-xp 0 {dev} {stat.st_ino} {lib}\n")
-        self.write("sockets", f"""u_str ESTAB 0 0 * 200 * 300 users:(("cs2",pid=425,fd=4))
-u_str ESTAB 0 0 {self.home}/wayland-1 300 * 200 users:(("compositor",pid=5,fd=6))
-""")
-        return lib
 
     def test_live_bundled_sdl(self):
         lib = self.running()

@@ -1,20 +1,17 @@
 import subprocess
 import unittest
 
-import test_diagnostics
+from test_diagnostics import GameFixture
 
 
-class MouseTest(unittest.TestCase):
-    write = test_diagnostics.Diagnostics.write
-    profile = test_diagnostics.Diagnostics.profile
-
+class MouseTest(GameFixture, unittest.TestCase):
     def setUp(self):
-        test_diagnostics.Diagnostics.setUp(self)
-        test_diagnostics.Diagnostics.running(self)
+        super().setUp()
+        self.running()
         self.write("steamapps/appmanifest_730.acf", '"StateFlags" "4" "buildid" "1"')
         self.write(self.game / "csgo/maps/de_dust2.vpk", "")
         self.write("proc/meminfo", "MemAvailable: 8000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
-        self.write("pgrep", "#!/bin/sh\n[ -f active ] || exit 1\necho 425\n", 0o755)
+        self.stub("pgrep", "[ -f active ] || exit 1\necho 425")
         self.script.write_text(self.script.read_text().replace(
             "from pathlib import Path", "from pathlib import Path\n" + FIXTURES))
 

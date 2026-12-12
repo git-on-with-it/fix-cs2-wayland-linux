@@ -2,18 +2,14 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import tempfile
 import unittest
 
+from fixtures import Sandbox, SCRIPT
 
-SCRIPT = Path(__file__).resolve().parents[1] / "fix-cs2-wayland"
 
-
-class ApplyTests(unittest.TestCase):
+class ApplyTests(Sandbox, unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name)
+        super().setUp()
         self.runtime = self.home / "run"
         self.runtime.mkdir()
         sock = socket.socket(socket.AF_UNIX)
@@ -28,19 +24,12 @@ class ApplyTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.write_text(text)
             path.chmod(0o751)
-        for name, body in {
-            "id": "echo 1000",
-            "systemctl": 'echo "$@" >> "$HOME/calls"\n[ "$2" != "$FAIL" ]',
-        }.items():
-            stub = self.home / name
-            stub.write_text("#!/bin/sh\n" + body + "\n")
-            stub.chmod(0o700)
 
     def apply(self, *args, fail="", steam=""):
         return subprocess.run(
             ["bash", str(SCRIPT), *args], cwd=self.home, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=dict(HOME=str(self.home), PATH=f"{self.home}:{os.defpath}",
+            env=dict(self.env,
                      XDG_RUNTIME_DIR=str(self.runtime), WAYLAND_DISPLAY="wayland-1",
                      FAIL=fail, STEAM_DIR=str(steam)),
         )
@@ -143,36 +132,27 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(backup.read_text(), "stale\n")
 
     def test_update_during_generation_is_not_adopted_as_original(self):
-        stub = self.home / "sed"
-        stub.write_text(f'''#!/bin/sh
-/usr/bin/sed "$@"
+        self.stub("sed", f'''/usr/bin/sed "$@"
 if [ "$3" = "{self.launcher}" ]; then echo updated > "$3"; fi
 ''')
-        stub.chmod(0o755)
         result = self.apply("--legacy")
         self.assertEqual(self.launcher.read_text(), "updated\n")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(Path(f"{self.launcher}.backup-before-wayland-fix").exists())
 
     def test_runtime_mode_change_during_generation_stops_install(self):
-        stub = self.home / "awk"
-        stub.write_text(f'''#!/bin/sh
-/usr/bin/awk "$@"
+        self.stub("awk", f'''/usr/bin/awk "$@"
 if [ "$4" = "{self.entry}" ]; then chmod 700 "$4"; fi
 ''')
-        stub.chmod(0o755)
         result = self.apply("--patch-sniper")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.entry.stat().st_mode & 0o777, 0o700)
         self.assertNotIn("WAYLAND_DISPLAY", self.entry.read_text())
 
     def test_repair_started_after_preflight_blocks_replacement(self):
-        stub = self.home / "cp"
-        stub.write_text(f'''#!/bin/sh
-/usr/bin/cp "$@"
+        self.stub("cp", f'''/usr/bin/cp "$@"
 mkdir -p "{self.steam}/steamapps/downloading/730"
 ''')
-        stub.chmod(0o755)
         result = self.apply("--legacy")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("x11", self.launcher.read_text())
