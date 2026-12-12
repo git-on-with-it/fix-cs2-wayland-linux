@@ -54,6 +54,17 @@ class MouseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.count("launch:"), 2)
 
+    def test_external_library_uses_snap_client_and_shader_log(self):
+        root = self.home / "snap/steam/common/.local/share/Steam"
+        self.write(root / "steamapps/libraryfolders.vdf", f'"path" "{self.home}"')
+        self.env["STEAM_DIR"] = str(root)
+        result = self.run_test("shader")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("client: /snap/bin/steam", result.stdout)
+        del self.env["STEAM_DIR"]
+        self.write("steam/steamapps/libraryfolders.vdf", f'"path" "{self.home}"')
+        self.assertNotIn("launch:", self.failed())
+
     def test_only_snap_exit_one_gets_grace(self):
         self.assertIn("exit status 1", self.failed("delayed"))
         self.snap()
@@ -141,7 +152,7 @@ active = Path("active")
 clock = 0
 requests = 0
 manifest = Path("steamapps/appmanifest_730.acf")
-console = Path(os.environ["STEAM_DIR"]) / "logs/console_log.txt"
+console = Path(os.environ.get("STEAM_DIR", ".")) / "logs/console_log.txt"
 time.monotonic = lambda: clock
 def tick(seconds):
     global clock
@@ -198,6 +209,7 @@ def run(args, **kw):
     if requests == 2 and scenario in ("update", "repeat") and clock < 2:
         sys.exit("premature retry")
     clock = 0
+    print("client:", args[0])
     print("launch:", *args[1:])
     if scenario == "repeat" or (scenario == "update" and requests == 1):
         Path("logs").mkdir(exist_ok=True)

@@ -150,6 +150,21 @@ u_str ESTAB 0 0 {self.home}/wayland-1 300 * 200 users:(("compositor",pid=5,fd=6)
         self.assertIn("Session: unknown", result.stdout)
         self.assertNotIn("private", result.stdout)
 
+    def test_offline_external_install_reports_only_unambiguous_metadata(self):
+        self.write("pgrep", "#!/bin/sh\nexit 1\n", 0o755)
+        del self.env["STEAM_DIR"]
+        folders = f'"path" "{self.home}"'
+        self.write(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/libraryfolders.vdf", folders)
+        self.write("steamapps/appmanifest_730.acf", '"buildid" "123456"')
+        output = self.cli("--report").stdout
+        for field in ("Installed CS2 build: 123456", "Steam packaging: Flatpak",
+                      "Live evidence", "Mapped SDL: unknown", "verified: no"):
+            self.assertIn(field, output)
+        self.write("steam/steamapps/libraryfolders.vdf", folders)
+        output = self.cli("--report").stdout
+        self.assertIn("Steam packaging: unknown", output)
+        self.assertNotIn("123456", output)
+
     def test_report_without_game_does_not_infer_backend_or_packaging(self):
         self.write("pgrep", "#!/bin/sh\necho private-host >&2\nexit 1\n", 0o755)
         result = self.cli("--report")
