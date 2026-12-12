@@ -11,12 +11,13 @@
 #      without symlinking the host Wayland socket into snap.steam, so
 #      SteamLinuxRuntime_sniper (pressure-vessel) omits the socket from the container.
 #
-# Requirements: bash, coreutils, awk, sed. No python3, no sudo/root.
+# Requirements: bash, coreutils, awk, sed; python3 for diagnostics. No sudo/root.
 # Supported installs: native Steam, Ubuntu Steam Snap, Flatpak Steam, custom libraries.
 #
 # Usage:
 #   fix-cs2-wayland              Apply the fix (skips safely if not on Wayland)
 #   fix-cs2-wayland --status     Show detected paths and current state
+#   fix-cs2-wayland --verify     Verify live CS2 Wayland evidence (pgrep, ss)
 #   fix-cs2-wayland --revert     Restore backups, remove service and symlink
 #   fix-cs2-wayland --force      Apply even when no Wayland session is detected
 #   fix-cs2-wayland --version    Print script version
@@ -26,13 +27,16 @@ set -euo pipefail
 
 VERSION="1.1.0"
 
-ACTION="apply"
+ACTION=""
 FORCE=0
 for arg in "$@"; do
     case "$arg" in
-        --apply)  ACTION="apply" ;;
-        --status) ACTION="status" ;;
-        --revert) ACTION="revert" ;;
+        --apply|--status|--verify|--revert)
+            if [ -n "$ACTION" ] && [ "$ACTION" != "${arg#--}" ]; then
+                echo "Conflicting actions: choose one of --apply, --status, --verify or --revert." >&2
+                exit 1
+            fi
+            ACTION="${arg#--}" ;;
         --force)  FORCE=1 ;;
         -h|--help) ACTION="help" ;;
         --version) ACTION="version" ;;
@@ -42,6 +46,7 @@ for arg in "$@"; do
             ;;
     esac
 done
+ACTION="${ACTION:-apply}"
 
 UID_NUM="$(id -u)"
 WAYLAND_SOCK="${WAYLAND_DISPLAY:-wayland-0}"
@@ -127,54 +132,188 @@ for lib in "${STEAM_LIBS[@]:-}"; do
     [ -f "$s" ] && SLR_ENTRIES+=("$s")
 done
 
+diagnostics() {
+    python3 -I - "$1" "$HOST_RUNTIME_DIR" "$WAYLAND_SOCK" "${STEAM_LIBS[@]}" <<'PY'
+import hashlib
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+action, runtime, display, *roots = sys.argv[1:]
+libraries = [Path(root) for root in roots]
+launchers = [root / "steamapps/common/Counter-Strike Global Offensive/game/cs2.sh"
+             for root in libraries]
+launchers = [path for path in launchers if path.is_file()]
+
+
+def launcher_default(path):
+    try:
+        pattern = r"""(?m)^[ \t]*(?:export[ \t]+)?SDL_VIDEO_DRIVER=(['"]?)(x11|wayland)\1[ \t]*;?[ \t]*(?:#.*)?$"""
+        values = re.findall(pattern, path.read_text())
+        if len(values) == 1:
+            return values[0][1]
+    except (OSError, UnicodeError):
+        pass
+    return "unknown"
+
+
+def launch_options(text):
+    # Track KeyValues nesting: other apps and nested properties can have the same keys.
+    tokens = iter(re.findall(r'"(?:\\.|[^"\\])*"|[{}]|[^\s{}"]+', text))
+    stack = []
+    apps = options = 0
+    value = ""
+    for token in tokens:
+        if token == "}":
+            stack.pop()
+            continue
+        key = token.strip('"').lower()
+        item = next(tokens)
+        if item == "{":
+            stack.append(key)
+            if stack[-2:] == ["apps", "730"]:
+                apps += 1
+        elif stack[-2:] == ["apps", "730"] and key == "launchoptions":
+            options += 1
+            value = item.strip('"').replace(r'\"', '"')
+    if stack or apps != 1 or options > 1:
+        raise ValueError
+    return value
+
+
+def steam_override():
+    try:
+        profiles = {path.resolve() for root in libraries
+                    for path in root.glob("userdata/*/config/localconfig.vdf")}
+        if len(profiles) != 1:
+            return "unknown (ambiguous profiles)" if profiles else "unknown"
+        args = shlex.split(launch_options(profiles.pop().read_text()))
+        if not any("SDL_VIDEO_DRIVER" in arg for arg in args):
+            return "none"
+        if args.count("%command%") == 1:
+            prefix = args[:args.index("%command%")]
+            if prefix[:1] == ["env"]:
+                prefix = prefix[1:]
+            drivers = [arg.split("=", 1)[1] for arg in prefix if arg.startswith("SDL_VIDEO_DRIVER=")]
+            if (all(re.fullmatch(r"\w+=.*", arg) for arg in prefix)
+                    and drivers in (["wayland"], ["x11"])):
+                return drivers[0]
+    except (OSError, ValueError, IndexError, StopIteration, RuntimeError):
+        pass
+    return "unknown"
+
+
+def compositor_connected(pid):
+    sock = Path(runtime) / display
+    if not sock.is_socket():
+        return False
+    output = subprocess.check_output(["ss", "-xnpH"], stderr=subprocess.DEVNULL, text=True)
+    clients, peers = set(), set()
+    for line in output.splitlines():
+        row = line.split(None, 8)
+        if len(row) < 8 or row[:2] != ["u_str", "ESTAB"]:
+            continue
+        if len(row) == 9 and f",pid={pid}," in row[8]:
+            clients.add((row[5], row[7]))
+        if row[4] == str(sock):
+            peers.add((row[7], row[5]))
+    return bool(clients & peers)
+
+
+def mapped_sdl(proc, game):
+    rows = [line.split(None, 5) for line in (proc / "maps").read_text().splitlines()
+            if "/libSDL3.so" in line]
+    (device, inode, name), = {tuple(row[3:]) for row in rows}
+    path = Path(name)
+    if not path.is_absolute() or not re.fullmatch(r"libSDL3\.so(?:\.\d+)*", path.name):
+        raise ValueError
+    # Container paths may only exist in the game's mount namespace.
+    source = proc / "root" / path.relative_to("/") if (proc / "root").exists() else path
+    with source.open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (info.st_ino != int(inode) or
+                [os.major(info.st_dev), os.minor(info.st_dev)] !=
+                [int(part, 16) for part in device.split(":")]):
+            raise ValueError
+        digest = hashlib.sha256(stream.read()).hexdigest()
+    kind = "bundled" if path.parent == game / "bin/linuxsteamrt64" else "unknown"
+    if "SteamLinuxRuntime_sniper" in path.parts or path.parts[:3] == ("/", "usr", "lib"):
+        kind = "runtime"
+    return name, kind, digest
+
+
+# These fields contain only fixed labels, a numeric build, a digest and a boolean.
+REPORT_FIELDS = ("build", "driver", "compositor", "sdl", "sha256", "verified")
+
+
+def live_checks(expected_pid=None):
+    data = dict(build="unknown", driver="unknown", compositor="unknown",
+                sdl="unknown", sha256="unknown", path="unknown", verified=False)
+    try:
+        pid, = subprocess.check_output(["pgrep", "-u", str(os.getuid()), "-x", "cs2"],
+                                       stderr=subprocess.DEVNULL, text=True).split()
+        if not pid.isdecimal() or (expected_pid is not None and pid != str(expected_pid)):
+            return data
+        proc = Path("/proc") / pid
+        identity = proc.stat()
+        exe = (proc / "exe").resolve(strict=True)
+        game, = [p.parent for p in launchers if exe == p.parent / "bin/linuxsteamrt64/cs2"]
+        data["pid"] = pid
+        manifest = (game.parents[2] / "appmanifest_730.acf").read_text()
+        data["build"], = re.findall(r'"buildid"\s+"([0-9]+)"', manifest)
+        env = (proc / "environ").read_bytes().split(b"\0")
+        drivers = {v.split(b"=", 1)[1] for v in env
+                   if v.startswith((b"SDL_VIDEO_DRIVER=", b"SDL_VIDEODRIVER="))}
+        if drivers in ({b"wayland"}, {b"x11"}):
+            data["driver"] = drivers.pop().decode()
+        data["path"], data["sdl"], data["sha256"] = mapped_sdl(proc, game)
+        data["compositor"] = "connected" if compositor_connected(pid) else "not confirmed"
+        data["verified"] = (data["driver"] == "wayland" and data["compositor"] == "connected"
+                            and data["sdl"] != "unknown" and os.path.samestat(identity, proc.stat()))
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
+        pass
+    return data
+
+
+if action == "verify":
+    result = live_checks()
+    print("CS2 build: {build}\nRequested SDL driver: {driver}\nWayland compositor: {compositor}"
+          "\nMapped SDL ({sdl}): {path}\nSDL SHA-256: {sha256}".format(**result))
+    if not result["verified"]:
+        sys.exit("NOT VERIFIED: need one accessible CS2 process and consistent live Wayland evidence.")
+    print("PASS: live CS2 Wayland connection verified")
+elif action == "status":
+    for path in launchers:
+        print(f"  {path}\n    Launcher default : {launcher_default(path)}")
+    print("  CS2 Steam override :", steam_override())
+PY
+}
+
 show_status() {
+    local link="$SNAP_RUNTIME_DIR/$WAYLAND_SOCK" state enabled f
     echo "=== Environment ==="
     echo "  Session type     : ${XDG_SESSION_TYPE:-unknown}"
     echo "  Wayland socket   : $(is_wayland_session && echo "present (${HOST_RUNTIME_DIR}/${WAYLAND_SOCK})" || echo "not found")"
     echo "  Steam Snap       : $(is_steam_snap_installed && echo "detected" || echo "not detected")"
-    if is_steam_snap_installed; then
-        if [ -L "${SNAP_RUNTIME_DIR}/${WAYLAND_SOCK}" ]; then
-            echo "  Snap socket link : $(ls -l "${SNAP_RUNTIME_DIR}/${WAYLAND_SOCK}" | sed 's/.* -> /-> /')"
-        else
-            echo "  Snap socket link : MISSING"
+    if [ -L "$link" ]; then
+        state=broken
+        if [ -S "$link" ]; then
+            state=mismatch
+            if [ "$link" -ef "$HOST_RUNTIME_DIR/$WAYLAND_SOCK" ]; then state=connected; fi
         fi
-        echo "  Systemd service  : $([ -f "${SERVICE_PATH}" ] && echo "installed" || echo "not installed")"
+        printf '  Snap socket link : -> %q (%s)\n' "$(readlink "$link")" "$state"
+    else
+        echo "  Snap socket link : MISSING"
     fi
+    enabled=$(systemctl --user is-enabled "$SERVICE_NAME" 2>/dev/null || :)
+    case "$enabled" in enabled|disabled|masked|enabled-runtime|not-found) ;; *) enabled=unknown ;; esac
+    echo "  Systemd service  : $([ -f "$SERVICE_PATH" ] && echo installed || echo 'not installed'), login: $enabled"
     echo
     echo "=== CS2 launchers (${#CS2_SCRIPTS[@]}) ==="
-    for f in "${CS2_SCRIPTS[@]:-}"; do
-        [ -n "$f" ] || continue
-        echo "  $f"
-        sed -n 's/^\([ \t]*\)\(.*SDL_VIDEO_DRIVER=.*\)/\1-> \2/p' "$f" | head -3 | sed 's/^/    /'
-        # Upstream-fix check: CS2 bundles its own libSDL3. The mouse bug is fixed
-        # upstream in SDL 3.4.18. If CS2's bundled copy reaches that version,
-        # this script is no longer needed.
-        sdl_img="${f%/game/cs2.sh}/game/bin/linuxsteamrt64/libSDL3.so.0"
-        if [ -f "$sdl_img" ]; then
-            sdl_ver=$(LC_ALL=C grep -aom1 -E '3\.[0-9]+\.[0-9]+(\.[0-9]+)?' "$sdl_img" 2>/dev/null || true)
-            sdl_head=""
-            LC_ALL=C grep -aqE "\-HEAD" "$sdl_img" 2>/dev/null && sdl_head=" (dev snapshot)" || true
-            sdl_ver=${sdl_ver%%-*}
-            if [ -n "$sdl_ver" ]; then
-                fixed=$(awk 'BEGIN{split(ARGV[1],a,"."); split(ARGV[2],b,"."); v=(a[1]*1000000+a[2]*1000+a[3]); w=(b[1]*1000000+b[2]*1000+b[3]); print (v>=w) ? 1 : 0}' "$sdl_ver" "3.4.18")
-                if [ "$fixed" = "1" ]; then
-                    if [ -n "$sdl_head" ]; then
-                        echo "    -> Bundled SDL : $sdl_ver$sdl_head"
-                        echo "    -> This dev snapshot may contain the upstream 3.4.18 fix. If the mouse"
-                        echo "       bug still occurs without this script, Valve's CS2 copy is old and"
-                        echo "       the script stays useful; keep or revert both are safe."
-                    else
-                        echo "    -> Bundled SDL : $sdl_ver (includes the upstream 3.4.18 mouse fix)"
-                        echo "    -> Upstream is fixed: you can run '$(basename "$0") --revert' and use stock CS2."
-                    fi
-                else
-                    echo "    -> Bundled SDL : $sdl_ver (pre-3.4.18: contains the XInput2 mouse bug)"
-                fi
-            else
-                echo "    -> Bundled SDL : unknown version ($sdl_img)"
-            fi
-        fi
-    done
+    diagnostics status
     echo
     echo "=== SteamLinuxRuntime_sniper entry points (${#SLR_ENTRIES[@]}) ==="
     for f in "${SLR_ENTRIES[@]:-}"; do
@@ -262,6 +401,9 @@ revert_all() {
 }
 
 case "$ACTION" in
+    verify)
+        diagnostics verify
+        ;;
     status)
         show_status
         ;;
