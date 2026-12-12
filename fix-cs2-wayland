@@ -18,6 +18,7 @@
 #   fix-cs2-wayland              Apply the fix (skips safely if not on Wayland)
 #   fix-cs2-wayland --status     Show detected paths and current state
 #   fix-cs2-wayland --verify     Verify live CS2 Wayland evidence (pgrep, ss)
+#   fix-cs2-wayland --test       Test two offline Dust II launches (interactive terminal)
 #   fix-cs2-wayland --revert     Restore backups, remove service and symlink
 #   fix-cs2-wayland --force      Apply even when no Wayland session is detected
 #   fix-cs2-wayland --version    Print script version
@@ -31,9 +32,9 @@ ACTION=""
 FORCE=0
 for arg in "$@"; do
     case "$arg" in
-        --apply|--status|--verify|--revert)
+        --apply|--status|--verify|--test|--revert)
             if [ -n "$ACTION" ] && [ "$ACTION" != "${arg#--}" ]; then
-                echo "Conflicting actions: choose one of --apply, --status, --verify or --revert." >&2
+                echo "Conflicting actions: choose one of --apply, --status, --verify, --test or --revert." >&2
                 exit 1
             fi
             ACTION="${arg#--}" ;;
@@ -133,13 +134,18 @@ for lib in "${STEAM_LIBS[@]:-}"; do
 done
 
 diagnostics() {
-    python3 -I - "$1" "$HOST_RUNTIME_DIR" "$WAYLAND_SOCK" "${STEAM_LIBS[@]}" <<'PY'
+    python3 -I - "$1" "$HOST_RUNTIME_DIR" "$WAYLAND_SOCK" "${STEAM_LIBS[@]}" 3<&0 <<'PY'
 import hashlib
 import os
 import re
+import secrets
+import select
 import shlex
+import signal
 import subprocess
 import sys
+import termios
+import time
 from pathlib import Path
 
 action, runtime, display, *roots = sys.argv[1:]
@@ -278,7 +284,141 @@ def live_checks(expected_pid=None):
     return data
 
 
-if action == "verify":
+def game_pid():
+    result = subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "cs2"],
+                            capture_output=True, text=True)
+    if result.returncode == 1:
+        return None
+    result.check_returncode()
+    pid, = result.stdout.split()
+    return int(pid)
+
+
+def low_memory():
+    info = (Path("/proc") / "meminfo").read_text()
+    values = {k: int(v) for k, v in re.findall(
+        r"^(MemAvailable|SwapTotal|SwapFree):\s+(\d+)", info, re.M)}
+    return (values["MemAvailable"] < 3 * 1048576 or
+            values["SwapFree"] < min(1048576, values["SwapTotal"] / 4))
+
+
+def build_state(root):
+    text = (root / "steamapps/appmanifest_730.acf").read_text()
+    build, = re.findall(r'"buildid"\s+"([0-9]+)"', text)
+    state, = re.findall(r'"StateFlags"\s+"([0-9]+)"', text)
+    return build, state == "4"
+
+
+def test_mode(game):
+    files = [game / "cs2.sh"] + [
+        root / "steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point" for root in libraries]
+    return tuple(hashlib.sha256(path.read_bytes()).digest() if path.is_file() else None
+                 for path in files)
+
+
+def test_launch(root, game, retry):
+    if game_pid():
+        sys.exit("CS2 already running; close it first.")
+    if root.is_relative_to(Path.home() / "snap/steam"):
+        steam = ["/snap/bin/steam"]
+    elif root.is_relative_to(Path.home() / ".var/app/com.valvesoftware.Steam"):
+        steam = ["flatpak", "run", "com.valvesoftware.Steam"]
+    else:
+        steam = ["steam"]
+    # A fresh inert argument ties the process to this request, even on PID reuse.
+    flags = ["-insecure", "+map", "de_dust2", "-wayland-test-" + secrets.token_hex(12)]
+    if low_memory():
+        sys.exit("Low memory; launch cancelled.")
+    build, _ = build_state(root)
+    mode = test_mode(game)
+    log = root / "logs/console_log.txt"
+    offset = log.stat().st_size if log.exists() else 0
+    update = False
+    subprocess.run(steam + ["-applaunch", "730", *flags], check=True, timeout=30)
+    deadline = time.monotonic() + 1800
+    while not (pid := game_pid()):
+        if time.monotonic() >= deadline:
+            sys.exit("Timed out waiting for CS2.")
+        if not update and log.exists():
+            with log.open("rb") as stream:
+                stream.seek(offset)
+                update = any(b"GameAction [AppID 730," in line and
+                             b"LaunchApp failed with AppError_19 " in line for line in stream)
+        if update:
+            if not retry:
+                sys.exit("Another Steam update required; restart --test.")
+            current, ready = build_state(root)
+            if ready and current != build:
+                print("Steam update complete; retrying once.", flush=True)
+                return test_launch(root, game, retry=False)
+        time.sleep(1)
+
+    fd = os.pidfd_open(pid)
+    try:
+        proc = Path("/proc") / str(pid)
+        args = (proc / "cmdline").read_bytes()
+        if ((proc / "exe").resolve(strict=True) != game / "bin/linuxsteamrt64/cs2"
+                or b"\0" + b"\0".join(map(os.fsencode, flags)) + b"\0" not in args):
+            sys.exit("Unrelated CS2 session; left running.")
+        start = time.monotonic()
+        evidence = None
+        while not select.select([fd], [], [], 1)[0]:
+            if low_memory():
+                if (proc / "cmdline").read_bytes() == args:
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                sys.exit("Low memory; test aborted. Check that CS2 has closed.")
+            if evidence is None and time.monotonic() - start >= 90:
+                evidence = live_checks(pid)
+                print("90 seconds reached. Exit CS2 after testing movement.", flush=True)
+        if not evidence or not evidence["verified"]:
+            sys.exit("Early exit or Wayland not verified.")
+        if (evidence["build"] != build or build_state(root) != (build, True)
+                or test_mode(game) != mode):
+            sys.exit("Mode or build changed; restart --test.")
+        return evidence, mode
+    finally:
+        os.close(fd)
+
+
+def mouse_test():
+    if not os.isatty(3):
+        sys.exit("Run --test from an interactive terminal.")
+    if len(launchers) != 1:
+        sys.exit("Need one CS2 installation.")
+    game = launchers[0].parent
+    root = game.parents[3]
+    if not (game / "csgo/maps/de_dust2.vpk").is_file():
+        sys.exit("Dust II missing.")
+    previous = None
+    print("Safety reserves, not CS2 requirements: keep 3 GiB available RAM and "
+          "25% of swap free (up to 1 GiB, none on swapless hosts). "
+          "Below either, the test requests CS2 exit.")
+    with os.fdopen(3, "rb", buffering=0) as terminal:
+        for number in (1, 2):
+            print(f"Run {number}/2: test both axes before and after switching windows. "
+                  "Stay in Dust II for at least 90 seconds, then quit.", flush=True)
+            data, mode = test_launch(root, game, retry=number == 1)
+            key = (mode, data["driver"], data["sdl"], data["build"], data["sha256"])
+            if previous and key != previous:
+                sys.exit("Mode, build or SDL changed; restart --test.")
+            previous = key
+            print("Verified Wayland, build {build}, SDL {sha256}".format(**data))
+            termios.tcflush(3, termios.TCIFLUSH)
+            print("Dust II: free horizontal AND vertical movement both before and after Alt+Tab? "
+                  f"Type yes {number} to confirm: ", end="", flush=True)
+            if terminal.readline().strip() != f"yes {number}".encode():
+                sys.exit("Movement not confirmed; restart --test.")
+            if build_state(root) != (data["build"], True) or test_mode(game) != mode:
+                sys.exit("Mode or build changed; restart --test.")
+    print("PASS: two verified and confirmed Dust II sessions.")
+
+
+if action == "test":
+    try:
+        mouse_test()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        sys.exit(f"Test interrupted or unavailable; restart --test. {error}")
+elif action == "verify":
     result = live_checks()
     print("CS2 build: {build}\nRequested SDL driver: {driver}\nWayland compositor: {compositor}"
           "\nMapped SDL ({sdl}): {path}\nSDL SHA-256: {sha256}".format(**result))
@@ -562,8 +702,8 @@ revert_all() {
 }
 
 case "$ACTION" in
-    verify)
-        diagnostics verify
+    verify|test)
+        diagnostics "$ACTION"
         ;;
     status)
         show_status
