@@ -6,6 +6,8 @@
 # Reuse an existing %command%; keep game flags after it. To undo, remove
 # only your additions. --revert does not change Launch Options.
 # December's Steam Snap sessions used patched sniper; bridge alone unconfirmed.
+# Snap setup exits 2 if the runtime decision is pending. To opt in to the
+# baseline approach, close Steam and rerun setup with --patch-sniper.
 #
 # Run as your normal user. Finish Steam updates and repairs before changes.
 # Requires Bash, coreutils, awk, grep, sed, cmp and Python 3; Snap uses user systemd.
@@ -103,14 +105,14 @@ is_steam_snap_installed() {
 }
 
 SNAP_ROOT="$HOME/snap/steam/common/.local/share/Steam"
-STEAM_ROOTS=(
+FLATPAK_ROOT="$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
+NATIVE_ROOTS=(
     "$HOME/.local/share/Steam"
     "$HOME/steam"
     "$HOME/.steam/steam"
     "$HOME/.steam/root"
-    "$SNAP_ROOT"
-    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
 )
+STEAM_ROOTS=("${NATIVE_ROOTS[@]}" "$SNAP_ROOT" "$FLATPAK_ROOT")
 if [[ -n ${STEAM_DIR:-} ]]; then STEAM_ROOTS=("$STEAM_DIR"); fi
 
 discover_steam_libraries() {
@@ -138,46 +140,51 @@ discover_steam_libraries() {
 }
 
 LAUNCHER_PATH="steamapps/common/Counter-Strike Global Offensive/game/cs2.sh"
+SNIPER_PATH="steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point"
 SELECTED_SNAP=0
-# A secondary library belongs to the client listing it, even outside ~/snap.
-if [[ $ACTION == apply || $ACTION == revert ]]; then
-    selected=""
-    for root in "${STEAM_ROOTS[@]}"; do
-        [[ -d $root ]] || continue
-        root=$(readlink -f -- "$root")
-        [[ $root != "$selected" ]] || continue
-        mapfile -t candidates < <(discover_steam_libraries "$root")
-        for lib in "${candidates[@]}"; do
-            [[ -f $lib/$LAUNCHER_PATH ]] || continue
-            if [[ -n $selected ]]; then
-                echo "Multiple CS2 installations; select one with STEAM_DIR=/path/to/Steam." >&2
-                exit 1
-            fi
-            selected=$root
-            STEAM_LIBS=("${candidates[@]}")
+declare -A clients=()
+installations=()
+CS2_SCRIPTS=()
+SLR_ENTRIES=()
+# Deduplicate aliases, but retain both claims if clients share a library.
+for root in "${STEAM_ROOTS[@]}"; do
+    [[ -d $root ]] || continue
+    root=$(readlink -f -- "$root")
+    [[ ! ${clients[$root]+yes} ]] || continue
+    package=unknown
+    if [[ $root -ef $SNAP_ROOT ]]; then
+        package=Snap
+    elif [[ $root -ef $FLATPAK_ROOT ]]; then
+        package=Flatpak
+    else
+        for native in "${NATIVE_ROOTS[@]}"; do
+            if [[ $root -ef $native ]]; then package=native; break; fi
         done
+    fi
+    clients[$root]=$package
+    mapfile -t candidates < <(discover_steam_libraries "$root")
+    entries=()
+    count=${#CS2_SCRIPTS[@]}
+    for lib in "${candidates[@]}"; do
+        installations+=("$root" "$lib" "$package")
+        [[ ! -f $lib/$LAUNCHER_PATH ]] || CS2_SCRIPTS+=("$lib/$LAUNCHER_PATH")
+        [[ ! -f $lib/$SNIPER_PATH ]] || entries+=("$lib/$SNIPER_PATH")
     done
-    if [[ -z $selected ]]; then
+    if [[ $ACTION != apply && $ACTION != revert ]] || (( ${#CS2_SCRIPTS[@]} > count )); then
+        SLR_ENTRIES+=("${entries[@]}")
+        if [[ $package == Snap ]]; then SELECTED_SNAP=1; fi
+    fi
+done
+if [[ $ACTION == apply || $ACTION == revert ]]; then
+    if (( ! ${#CS2_SCRIPTS[@]} )); then
         echo "No CS2 launcher found. Check STEAM_DIR=/path/to/Steam and finish Steam repairs." >&2
         exit 1
     fi
-    if [[ $selected -ef $SNAP_ROOT ]]; then SELECTED_SNAP=1; fi
-else
-    mapfile -t STEAM_LIBS < <(discover_steam_libraries "${STEAM_ROOTS[@]}")
 fi
 
-CS2_SCRIPTS=()
-SLR_ENTRIES=()
-for lib in "${STEAM_LIBS[@]:-}"; do
-    [ -n "$lib" ] || continue
-    c="$lib/$LAUNCHER_PATH"
-    s="$lib/steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point"
-    [ -f "$c" ] && CS2_SCRIPTS+=("$c")
-    [ -f "$s" ] && SLR_ENTRIES+=("$s")
-done
-
 diagnostics() {
-    python3 -I - "$1" "$HOST_RUNTIME_DIR" "$WAYLAND_SOCK" "${STEAM_LIBS[@]}" 3<&0 <<'PY'
+    python3 -I - "$1" "$HOST_RUNTIME_DIR" "$WAYLAND_SOCK" "$LAUNCHER_PATH" "$SNIPER_PATH" \
+        "${installations[@]}" 3<&0 <<'PY'
 import hashlib
 import os
 import re
@@ -191,11 +198,14 @@ import termios
 import time
 from pathlib import Path
 
-action, runtime, display, *roots = sys.argv[1:]
-libraries = [Path(root) for root in roots]
-launchers = [root / "steamapps/common/Counter-Strike Global Offensive/game/cs2.sh"
-             for root in libraries]
-launchers = [path for path in launchers if path.is_file()]
+action, runtime, display, launcher_path, sniper_path, *roots = sys.argv[1:]
+libraries = []
+packages = {}
+for client, lib, package in zip(roots[::3], roots[1::3], roots[2::3]):
+    libraries.append((Path(client), Path(lib)))
+    packages[Path(client)] = package
+games = [(client, lib, lib / launcher_path) for client, lib in libraries
+         if (lib / launcher_path).is_file()]
 
 
 def launcher_default(path):
@@ -235,7 +245,9 @@ def launch_options(text):
 
 def steam_override():
     try:
-        profiles = {path.resolve() for root in libraries
+        if len(games) != 1:
+            return "unknown (ambiguous installation)"
+        profiles = {path.resolve() for root, _, _ in games
                     for path in root.glob("userdata/*/config/localconfig.vdf")}
         if len(profiles) != 1:
             return "unknown (ambiguous profiles)" if profiles else "unknown"
@@ -298,17 +310,6 @@ def mapped_sdl(proc, game):
 REPORT_FIELDS = ("build", "driver", "compositor", "sdl", "sha256", "verified", "packaging")
 
 
-def steam_packaging(root):
-    home = Path.home()
-    if root == home / "snap/steam/common/.local/share/Steam":
-        return "Snap"
-    if root == home / ".var/app/com.valvesoftware.Steam/.local/share/Steam":
-        return "Flatpak"
-    if root in (home / ".local/share/Steam", home / ".steam/steam", home / ".steam/root"):
-        return "native"
-    return "unknown"
-
-
 def gpu_ids():
     devices = set()
     for card in Path("/sys/class/drm").glob("card[0-9]*/device"):
@@ -325,18 +326,17 @@ def live_checks(expected_pid=None):
     data = dict(build="unknown", driver="unknown", compositor="unknown",
                 sdl="unknown", sha256="unknown", path="unknown", verified=False, packaging="unknown")
     try:
-        pid, = subprocess.check_output(["pgrep", "-u", str(os.getuid()), "-x", "cs2"],
-                                       stderr=subprocess.DEVNULL, text=True).split()
-        if not pid.isdecimal() or (expected_pid is not None and pid != str(expected_pid)):
+        pid = game_pid()
+        if not pid or (expected_pid is not None and pid != expected_pid):
             return data
-        proc = Path("/proc") / pid
+        proc = Path("/proc") / str(pid)
         identity = proc.stat()
         exe = (proc / "exe").resolve(strict=True)
-        game, = [p.parent for p in launchers if exe == p.parent / "bin/linuxsteamrt64/cs2"]
-        data["pid"] = pid
-        data["packaging"] = steam_packaging(game.parents[3])
-        manifest = (game.parents[2] / "appmanifest_730.acf").read_text()
-        data["build"], = re.findall(r'"buildid"\s+"([0-9]+)"', manifest)
+        (client, root, launcher), = [item for item in games
+                                     if exe == item[2].parent / "bin/linuxsteamrt64/cs2"]
+        game = launcher.parent
+        data["packaging"] = packages[client]
+        data["build"], _ = build_state(root)
         env = (proc / "environ").read_bytes().split(b"\0")
         drivers = {v.split(b"=", 1)[1] for v in env
                    if v.startswith((b"SDL_VIDEO_DRIVER=", b"SDL_VIDEODRIVER="))}
@@ -376,47 +376,39 @@ APP_RUNNING = 64
 def build_state(root):
     text = (root / "steamapps/appmanifest_730.acf").read_text()
     build, = re.findall(r'"buildid"\s+"([0-9]+)"', text)
-    state, = re.findall(r'"StateFlags"\s+"([0-9]+)"', text)
-    return build, int(state)
+    states = re.findall(r'"StateFlags"\s+"([0-9]+)"', text)
+    return build, int(states[0]) if len(states) == 1 else None
 
 
-def test_mode(game):
-    files = [game / "cs2.sh"] + [
-        root / "steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point" for root in libraries]
+def launcher_runtime_fingerprint(client, launcher):
+    files = [launcher] + [lib / sniper_path for owner, lib in libraries if owner == client]
     return tuple(hashlib.sha256(path.read_bytes()).digest() if path.is_file() else None
                  for path in files)
 
 
-def test_launch(root, game, retry):
-    if game_pid():
-        sys.exit("CS2 already running; close it first.")
-    packaging = steam_packaging(root)
-    if packaging == "Snap":
-        steam = ["/snap/bin/steam"]
-    elif packaging == "Flatpak":
-        steam = ["flatpak", "run", "com.valvesoftware.Steam"]
-    else:
-        steam = ["steam"]
-    # A fresh inert argument ties the process to this request, even on PID reuse.
-    flags = ["-insecure", "+map", "de_dust2", "-wayland-test-" + secrets.token_hex(12)]
-    if low_memory():
-        sys.exit("Low memory; launch cancelled.")
-    build, _ = build_state(root)
-    mode = test_mode(game)
-    log = root / "logs/console_log.txt"
-    offset = log.stat().st_size if log.exists() else 0
-    update = False
-    launch = subprocess.run(steam + ["-applaunch", "730", *flags], timeout=30)
-    provisional = packaging == "Snap" and launch.returncode == 1
-    if provisional:
-        print("Steam Snap exited 1; waiting up to 15 seconds for CS2 launch activity.", flush=True)
-    else:
-        launch.check_returncode()
+def wrapper_status(launch, packaging):
+    status = launch.poll()
+    if status and not (packaging == "Snap" and status == 1):
+        raise subprocess.CalledProcessError(status, launch.args)
+    return status
+
+
+def wait_for_game(launch, packaging, root, build, log, offset, retry):
+    update = activity = False
+    grace = None
     requested = time.monotonic()
-    while not (pid := game_pid()):
+    while True:
+        status = wrapper_status(launch, packaging)
+        if pid := game_pid():
+            return pid
+        if low_memory():
+            sys.exit("Low memory; test aborted. Steam may still start CS2; check and close it.")
         elapsed = time.monotonic() - requested
-        if elapsed >= 1800:
+        if elapsed >= 1800 or (status is None and elapsed >= 30):
             sys.exit("Timed out waiting for CS2.")
+        if status == 1 and grace is None and not activity:
+            grace = elapsed + 15
+            print("Steam Snap exited 1; waiting up to 15 seconds for CS2 launch activity.", flush=True)
         if not update and log.exists():
             with log.open("rb") as stream:
                 stream.seek(offset)
@@ -427,19 +419,78 @@ def test_launch(root, game, retry):
                         update = True
                     elif not re.search(rb"LaunchApp changed task to (ProcessingShaderCache|UpdatingApp)\b", line):
                         continue
-                    if provisional:
+                    if not activity:
                         print("Steam is updating CS2 or processing shaders; waiting for launch.", flush=True)
-                        provisional = False
+                        activity = True
+                offset = stream.tell()
         if update:
             if not retry:
                 sys.exit("Another Steam update required; restart --test.")
             current, state = build_state(root)
-            if state == INSTALLED and current != build:
+            if status is not None and state == INSTALLED and current != build:
                 print("Steam update complete; retrying once.", flush=True)
-                return test_launch(root, game, retry=False)
-        elif provisional and elapsed >= 15:
-            launch.check_returncode()
+                return None
+        elif not activity and grace is not None and elapsed >= grace:
+            raise subprocess.CalledProcessError(status, launch.args)
         time.sleep(1)
+
+
+def check_exit_status(fd):
+    # A pidfd signals death, not success. Steam normally owns the wait status.
+    if hasattr(os, "P_PIDFD"):
+        try:
+            result = os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            result = None
+        if result is not None:
+            if result.si_code != os.CLD_EXITED or result.si_status != 0:
+                sys.exit("CS2 crashed or exited abnormally; restart --test.")
+            return
+    print("CS2 exit status unavailable; confirm normal exit yourself.")
+
+
+def check_exit_logs(logs, pid):
+    for path, offset in logs.items():
+        if not path.exists():
+            continue
+        with path.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size >= offset:
+                stream.seek(offset)
+            for line in stream:
+                text = line.decode(errors="replace").lower()
+                if (re.search(rf"\b(?:cs2|appid[ :=]+730|{pid})\b", text)
+                        and re.search(r"segmentation fault|segfault|core dumped|crash(?:ed)?\b|"
+                                      r"abort(?:ed)?\b|killed|fatal error|sig(?:segv|abrt|kill|term)|"
+                                      r"(?:exit(?:ed)?(?: with)?(?: code| status)?|signal)[ :=]+-?[1-9]", text)):
+                    sys.exit("Steam log indicates a possible CS2 crash or abort; restart --test.")
+
+
+def test_launch(client, root, launcher, retry):
+    game = launcher.parent
+    if game_pid():
+        sys.exit("CS2 already running; close it first.")
+    packaging = packages[client]
+    if packaging == "Snap":
+        steam = ["/snap/bin/steam"]
+    elif packaging == "Flatpak":
+        steam = ["flatpak", "run", "com.valvesoftware.Steam"]
+    elif packaging == "native":
+        steam = ["steam"]
+    else:
+        sys.exit("Unknown Steam client packaging; select a recognized client root with STEAM_DIR.")
+    # A fresh inert argument ties the process to this request, even on PID reuse.
+    flags = ["-insecure", "+map", "de_dust2", "-wayland-test-" + secrets.token_hex(12)]
+    if low_memory():
+        sys.exit("Low memory; launch cancelled.")
+    build, _ = build_state(root)
+    mode = launcher_runtime_fingerprint(client, launcher)
+    log = client / "logs/console_log.txt"
+    logs = {path: path.stat().st_size if path.exists() else 0
+            for path in (log, log.with_name("gameprocess_log.txt"))}
+    launch = subprocess.Popen(steam + ["-applaunch", "730", *flags])
+    pid = wait_for_game(launch, packaging, root, build, log, logs[log], retry)
+    if pid is None:
+        return test_launch(client, root, launcher, retry=False)
 
     fd = os.pidfd_open(pid)
     try:
@@ -450,7 +501,7 @@ def test_launch(root, game, retry):
             sys.exit("Unrelated CS2 session; left running.")
         start = time.monotonic()
         evidence = None
-        while not select.select([fd], [], [], 1)[0]:
+        while True:
             if low_memory():
                 if (proc / "cmdline").read_bytes() == args:
                     signal.pidfd_send_signal(fd, signal.SIGTERM)
@@ -458,8 +509,13 @@ def test_launch(root, game, retry):
             if evidence is None and time.monotonic() - start >= 90:
                 evidence = live_checks(pid)
                 print("90 seconds reached. Exit CS2 after testing movement.", flush=True)
+            if select.select([fd], [], [], 1)[0]:
+                break
+        if wrapper_status(launch, packaging) is None:
+            sys.exit("Steam wrapper still running; launch outcome unknown.")
         if not evidence or not evidence["verified"]:
             sys.exit("Early exit or Wayland not verified.")
+        check_exit_status(fd)
         # Steam can clear AppRunning a few seconds after the pidfd reports exit.
         settle = time.monotonic() + 10
         while (state := build_state(root)) == (build, INSTALLED | APP_RUNNING):
@@ -467,20 +523,36 @@ def test_launch(root, game, retry):
                 sys.exit("Steam still reports CS2 running; restart --test once it clears.")
             time.sleep(1)
         if (evidence["build"] != build or state != (build, INSTALLED)
-                or test_mode(game) != mode):
+                or launcher_runtime_fingerprint(client, launcher) != mode):
             sys.exit("Mode or build changed; restart --test.")
-        return evidence, mode
+        check_exit_logs(logs, pid)
+        return evidence, mode, logs, pid
     finally:
         os.close(fd)
+
+
+def confirm_round(terminal, number):
+    while True:
+        termios.tcflush(terminal.fileno(), termios.TCIFLUSH)
+        print("Dust II: did you intentionally quit normally (no crash or abort), with free "
+              "horizontal AND vertical movement both before and after Alt+Tab? "
+              f"Type {number} or yes {number} to confirm, no to stop: ", end="", flush=True)
+        line = terminal.readline()
+        answer = line.strip().lower()
+        if not line or answer in (b"n", b"no"):
+            sys.exit("Round not confirmed; restart --test.")
+        if answer in (str(number).encode(), f"yes {number}".encode()):
+            return
+        print(f"Invalid response; still confirming round {number}.")
 
 
 def mouse_test():
     if not os.isatty(3):
         sys.exit("Run --test from an interactive terminal.")
-    if len(launchers) != 1:
-        sys.exit("Need one CS2 installation.")
-    game = launchers[0].parent
-    root = game.parents[3]
+    if len(games) != 1:
+        sys.exit("Need one CS2 installation and owning client. Select with STEAM_DIR.")
+    client, root, launcher = games[0]
+    game = launcher.parent
     if not (game / "csgo/maps/de_dust2.vpk").is_file():
         sys.exit("Dust II missing.")
     previous = None
@@ -491,20 +563,52 @@ def mouse_test():
         for number in (1, 2):
             print(f"Run {number}/2: test both axes before and after switching windows. "
                   "Stay in Dust II for at least 90 seconds, then quit.", flush=True)
-            data, mode = test_launch(root, game, retry=number == 1)
+            data, mode, logs, pid = test_launch(client, root, launcher, retry=number == 1)
             key = (mode, data["driver"], data["sdl"], data["build"], data["sha256"])
             if previous and key != previous:
                 sys.exit("Mode, build or SDL changed; restart --test.")
             previous = key
             print("Verified Wayland, build {build}, SDL {sha256}".format(**data))
-            termios.tcflush(3, termios.TCIFLUSH)
-            print("Dust II: free horizontal AND vertical movement both before and after Alt+Tab? "
-                  f"Type yes {number} to confirm: ", end="", flush=True)
-            if terminal.readline().strip() != f"yes {number}".encode():
-                sys.exit("Movement not confirmed; restart --test.")
-            if build_state(root) != (data["build"], INSTALLED) or test_mode(game) != mode:
+            confirm_round(terminal, number)
+            check_exit_logs(logs, pid)
+            if (build_state(root) != (data["build"], INSTALLED)
+                    or launcher_runtime_fingerprint(client, launcher) != mode):
                 sys.exit("Mode or build changed; restart --test.")
     print("PASS: two verified and confirmed Dust II sessions.")
+
+
+def report():
+    result = live_checks()
+    if len(games) == 1 and result["build"] == "unknown":
+        client, root, _ = games[0]
+        try:
+            result["packaging"] = packages[client]
+            result["build"], _ = build_state(root)
+        except (OSError, RuntimeError, ValueError):
+            pass
+    fields = {key: result[key] for key in REPORT_FIELDS}
+    fields["verified"] = "yes" if fields["verified"] else "no"
+    session = os.getenv("XDG_SESSION_TYPE")
+    if session not in ("wayland", "x11", "tty"):
+        session = "unknown"
+    print("# CS2 mouse and frame-time report\n\n## Observed\n")
+    print("- Installed CS2 build: {build}\n- Steam packaging: {packaging}".format(**fields))
+    print(f"- GPU PCI IDs: {gpu_ids()}\n- Session: {session}")
+    print("\n## Live evidence\n")
+    print("- Requested SDL driver: {driver}\n- Wayland compositor: {compositor}"
+          "\n- Mapped SDL: {sdl}\n- SDL SHA-256: {sha256}\n- Native Wayland verified: {verified}".format(**fields))
+    print("\n## User-reported\n")
+    for label in ("FPS", "Refresh rate", "VRR", "VSync", "Alt+Tab symptoms"):
+        print(f"- {label}: unknown")
+
+
+def verify():
+    result = live_checks()
+    print("CS2 build: {build}\nRequested SDL driver: {driver}\nWayland compositor: {compositor}"
+          "\nMapped SDL ({sdl}): {path}\nSDL SHA-256: {sha256}".format(**result))
+    if not result["verified"]:
+        sys.exit("NOT VERIFIED: need one accessible CS2 process and consistent live Wayland evidence.")
+    print("PASS: live CS2 Wayland connection verified")
 
 
 if action == "test":
@@ -513,31 +617,13 @@ if action == "test":
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         sys.exit(f"Test interrupted or unavailable; restart --test. {error}")
 elif action == "report":
-    result = live_checks()
-    fields = {key: result[key] for key in REPORT_FIELDS}
-    fields["verified"] = "yes" if fields["verified"] else "no"
-    session = os.getenv("XDG_SESSION_TYPE")
-    if session not in ("wayland", "x11", "tty"):
-        session = "unknown"
-    print("# CS2 mouse and frame-time report\n\n## Observed\n")
-    print("- CS2 build: {build}\n- Requested SDL driver: {driver}\n- Wayland compositor: {compositor}"
-          "\n- Mapped SDL: {sdl}\n- SDL SHA-256: {sha256}\n- Native Wayland verified: {verified}"
-          "\n- Steam packaging: {packaging}".format(**fields))
-    print(f"- GPU PCI IDs: {gpu_ids()}\n- Session: {session}")
-    print("\n## User-reported\n")
-    for label in ("FPS", "Refresh rate", "VRR", "VSync", "Alt+Tab symptoms"):
-        print(f"- {label}: unknown")
+    report()
 elif action == "verify":
-    result = live_checks()
-    print("CS2 build: {build}\nRequested SDL driver: {driver}\nWayland compositor: {compositor}"
-          "\nMapped SDL ({sdl}): {path}\nSDL SHA-256: {sha256}".format(**result))
-    if not result["verified"]:
-        sys.exit("NOT VERIFIED: need one accessible CS2 process and consistent live Wayland evidence.")
-    print("PASS: live CS2 Wayland connection verified")
+    verify()
 elif action == "override":
     print(steam_override())
 elif action == "status":
-    for path in launchers:
+    for _, _, path in games:
         print(f"  {path}\n    Launcher default : {launcher_default(path)}")
     print("  CS2 Steam override :", steam_override())
 PY
@@ -569,8 +655,10 @@ show_status() {
     echo "=== SteamLinuxRuntime_sniper entry points (${#SLR_ENTRIES[@]}) ==="
     for f in "${SLR_ENTRIES[@]:-}"; do
         [ -n "$f" ] || continue
-        if grep -q "$MARKER" "$f"; then
+        if known_bridge "$f"; then
             echo "  $f : patched"
+        elif grep -Fq "$MARKER" "$f"; then
+            echo "  $f : unrecognized bridge"
         else
             echo "  $f : unpatched"
         fi
@@ -578,7 +666,8 @@ show_status() {
 }
 
 patch_cs2_sh() (
-    local f="$1" tmp expected
+    local f="$1" tmp expected pin
+    pin=$(source_pin "$f")
     local assignment="^([[:blank:]]*export[[:blank:]]+SDL_VIDEO_DRIVER=)([\"']?)(x11|wayland|)\\2([[:blank:]]+#.*|[[:blank:]]*)$"
     local -a lines
     mapfile -t lines < <(grep -E '^[[:blank:]]*[^#]*SDL_VIDEO_DRIVER=' "$f")
@@ -596,39 +685,45 @@ patch_cs2_sh() (
     sed -E "s/$assignment/\\1\\2wayland\\2\\4/" "$f" > "$tmp"
     grep -Fxq -- "$expected" "$tmp"
     bash -n "$tmp"
-    chmod --reference="$f" "$tmp"
-    install_owned_file "$f" "$tmp"
+    install_owned_file "$f" "$tmp" "$pin"
 )
 
-patch_slr_entry() (
-    local f="$1" tmp block
-    block=$(cat <<'EOF'
+bridge_block() {
+    cat <<'EOF'
 if [ -n "${XDG_RUNTIME_DIR-}" ] && [ -S "${XDG_RUNTIME_DIR}/../${WAYLAND_DISPLAY:-wayland-0}" ] && [ ! -e "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}" ]; then
     ln -sT "../${WAYLAND_DISPLAY:-wayland-0}" "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}"
 fi
 EOF
-    )
+}
+
+known_bridge() {
+    local block existing
+    block=$(bridge_block)
+    existing=$(grep -A3 -x 'set -eu' "$1" | tail -n +2) || return 1
+    [[ $existing == "$block" || $existing == "${block/ln -sT/ln -sfn}" ]] && sh -n "$1"
+}
+
+patch_slr_entry() (
+    local f="$1" tmp block pin
+    pin=$(source_pin "$f")
     if [[ $(grep -cx 'set -eu' "$f") != 1 ]]; then
         echo "Expected one 'set -eu' insertion point; inspect $f" >&2
         exit 1
     fi
     if grep -Fq "$MARKER" "$f"; then
-        local existing
-        existing=$(grep -A3 -x 'set -eu' "$f" | tail -n +2)
-        if [[ $existing != "$block" && $existing != "${block/ln -sT/ln -sfn}" ]]; then
+        if ! known_bridge "$f"; then
             echo "Unrecognized Wayland bridge; inspect $f" >&2
             exit 1
         fi
-        sh -n "$f"
-        exit
+        exit 0
     fi
+    block=$(bridge_block)
     tmp=$(mktemp "$f.XXXXXX")
     trap 'rm -f -- "$tmp"' EXIT
     awk -v block="$block" '{print} $0 == "set -eu" {print block}' "$f" > "$tmp"
     [[ $(grep -A3 -x 'set -eu' "$tmp" | tail -n +2) == "$block" ]]
     sh -n "$tmp"
-    chmod --reference="$f" "$tmp"
-    install_owned_file "$f" "$tmp"
+    install_owned_file "$f" "$tmp" "$pin"
 )
 
 install_snap_wayland_bridge() (
@@ -679,6 +774,11 @@ file_hash() {
     [[ -f $1 && ! -L $1 ]] || return 1
     sum=$(sha256sum < "$1") || return 1
     printf '%s\n' "${sum%% *}"
+}
+
+source_pin() {
+    local hash mode
+    hash=$(file_hash "$1") && mode=$(stat -c %a -- "$1") && printf '%s %s\n' "$hash" "$mode"
 }
 
 # Publish complete records without replacing existing files or following links.
@@ -733,6 +833,75 @@ ensure_owned_link() {
         record_ownership "$link" "$record"
 }
 
+# Exchange keeps a racing writer's file reachable even if recovery is interrupted.
+replace_patch() {
+    python3 -I - "$1" "$2" "$3" "${STEAM_MANIFESTS[@]}" <<'PY'
+import ctypes
+import hashlib
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+target, candidate = map(Path, sys.argv[1:3])
+record = sys.argv[3]
+backup = Path(f"{target}.backup-before-wayland-fix")
+owner = Path(f"{target}.wayland-owner")
+stage = None
+
+
+def matches(path, digest):
+    info = path.lstat()
+    return (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == mode
+            and hashlib.sha256(path.read_bytes()).hexdigest() == digest)
+
+
+def idle():
+    for manifest in map(Path, sys.argv[4:]):
+        app = manifest.stem.split("_")[-1]
+        if (manifest.parent / "downloading" / app).exists():
+            return False
+        if manifest.exists() and re.findall(r'"StateFlags"\s+"(\d+)"', manifest.read_text(), re.I) != ["4"]:
+            return False
+    return True
+
+
+def exchange(a, b):
+    if rename(-100, os.fsencode(a), -100, os.fsencode(b), 2):  # AT_FDCWD, RENAME_EXCHANGE
+        raise OSError(os.strerror(ctypes.get_errno()))
+
+
+try:
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    _, original, patched, permissions = record.split()
+    mode = int(permissions, 8)
+    before, after = (patched, original) if candidate == backup else (original, patched)
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=target.name + ".exchange-", delete=False) as out:
+        stage = Path(out.name)
+        out.write(candidate.read_bytes())
+        out.flush()
+        os.fchmod(out.fileno(), mode)
+    if not (matches(stage, after) and matches(backup, original) and not owner.is_symlink()
+            and owner.read_bytes() == (record + "\n").encode() and idle() and matches(target, before)):
+        raise ValueError("Steam active or file changed")
+    exchange(stage, target)
+    try:
+        if not (matches(stage, before) and idle()):
+            raise ValueError("concurrent Steam change")
+    except (OSError, ValueError):
+        if matches(target, after):
+            exchange(target, stage)
+        raise
+    if not matches(target, after):
+        raise ValueError("replacement changed")
+    stage.unlink()
+except (AttributeError, OSError, ValueError) as error:
+    sys.exit(f"Conflict: {target}: {error}. Inspect backup, ownership and exchange file {stage} before retrying.")
+PY
+}
+
 # Callers validate a sibling temporary file before handing it over.
 install_owned_file() (
     local f=$1 tmp=$2 backup="$1.backup-before-wayland-fix" original patched mode copy record
@@ -758,8 +927,9 @@ install_owned_file() (
         ownership_conflict "$f" "existing backup or changed patch"
         return 1
     fi
-    original=$(file_hash "$f") || return 1
-    mode=$(stat -c %a -- "$f") && chmod "$mode" "$tmp" || return 1
+    [[ $(source_pin "$f") == "$3" ]] || { ownership_conflict "$f" "source changed"; return 1; }
+    read -r original mode <<< "$3"
+    chmod "$mode" "$tmp" || return 1
     copy=$(mktemp "$backup.XXXXXX") || return 1
     trap 'rm -f -- "$copy"' EXIT
     # Commit the backup and proof first. An interruption must never leave
@@ -767,21 +937,20 @@ install_owned_file() (
     cp -p -- "$f" "$copy" && [[ $(file_hash "$copy") == "$original" ]] &&
         ln -T -- "$copy" "$backup" &&
         record_ownership "$f" "patch $original $patched $mode" &&
-        [[ $(file_hash "$f") == "$original" ]] &&
-        mv -fT -- "$tmp" "$f"
+        replace_patch "$f" "$tmp" "patch $original $patched $mode"
 )
 
 revert_all() {
-    local f backup failed=0
+    local f backup record failed=0
     for f in "${CS2_SCRIPTS[@]:-}" "${SLR_ENTRIES[@]:-}"; do
         [ -n "$f" ] || continue
         backup="$f.backup-before-wayland-fix"
         [[ -e $backup || -L $backup || -e $f.wayland-owner || -L $f.wayland-owner ]] || continue
         if [[ ! -e $f.wayland-owner ]]; then
             ownership_conflict "$f" "legacy or incomplete backup without proof" || failed=1
-        elif ! verified_patch "$f"; then
+        elif ! record=$(cat -- "$f.wayland-owner") || ! verified_patch "$f"; then
             ownership_conflict "$f" "patch, permissions or backup changed" || failed=1
-        elif mv -fT -- "$backup" "$f" && rm -- "$f.wayland-owner"; then
+        elif replace_patch "$f" "$backup" "$record" && rm -- "$backup" "$f.wayland-owner"; then
             echo "Restored: $f"
         else
             failed=1
@@ -840,6 +1009,7 @@ remove_guidance() {
     echo "In CS2 Launch Options: Remove only SDL_VIDEO_DRIVER=wayland and the %command% placeholder if you added it; keep your other flags."
 }
 
+STEAM_MANIFESTS=()
 check_steam_idle() {
     local apps=$1 app=$2 manifest="$1/appmanifest_$2.acf"
     # StateFlags 4 alone means fully installed, without an update/validation flag.
@@ -848,11 +1018,12 @@ check_steam_idle() {
         echo "Steam app $app may be updating or under repair. Finish the repair/update and retry." >&2
         return 1
     fi
+    STEAM_MANIFESTS+=("$manifest")
 }
 
 if [[ $ACTION == apply || $ACTION == revert ]]; then
     if (( ${#CS2_SCRIPTS[@]} != 1 )); then
-        echo "Installation changed during detection; retry after Steam finishes." >&2
+        echo "Multiple CS2 installations or owners; select one with STEAM_DIR=/path/to/Steam." >&2
         exit 1
     fi
     if (( PATCH_SNIPER && (! SELECTED_SNAP || ${#SLR_ENTRIES[@]} != 1) )); then
@@ -906,5 +1077,11 @@ case "$ACTION" in
             echo "Legacy launcher mode. Launch CS2 and run fix-cs2-wayland --verify."
         fi
         show_status
+        if (( SELECTED_SNAP )) && { (( ${#SLR_ENTRIES[@]} != 1 )) || ! known_bridge "${SLR_ENTRIES[0]}"; }; then
+            trap - EXIT
+            echo "Snap setup incomplete: runtime decision needed. No unique recognized sniper bridge." >&2
+            echo "For the December approach, close Steam and rerun setup with --patch-sniper. Bridge-only remains experimental." >&2
+            exit 2
+        fi
         ;;
 esac

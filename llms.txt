@@ -9,11 +9,14 @@
   preserve other flags. `--legacy` opts into launcher edits.
 - [Snap comparison](docs/sniper-comparison.md): `--patch-sniper` is a
   separate shared runtime fallback. The two December baseline sessions
-  used patched sniper; bridge alone is unconfirmed.
+  used patched sniper; bridge alone is unconfirmed. Snap setup exits 2
+  for a pending runtime decision; opt in with Steam closed.
 - [CLI](fix-cs2-wayland): `--status` separates launcher default, override,
   socket, link and login enablement. Check these on launch failure.
   `--verify` needs a running game; unknown is not a pass. `--test` requests
-  two offline Dust II sessions with manual mouse checks around Alt+Tab.
+  two offline Dust II sessions. Confirm `1`, then `2` only after a normal
+  intentional quit and free movement on both axes before and after Alt+Tab.
+  Exit status may be unavailable; reject crashes with `no`.
 - Migration from v1.1.0: use Steam verification for a current launcher,
   review old Snap resources and repeat default setup. Never restore an
   unverified backup. `--revert` only undoes verified owned changes.

@@ -2,18 +2,14 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import tempfile
 import unittest
 
+from fixtures import Sandbox, SCRIPT
 
-SCRIPT = Path(__file__).resolve().parents[1] / "fix-cs2-wayland"
 
-
-class ApplyTests(unittest.TestCase):
+class ApplyTests(Sandbox, unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name)
+        super().setUp()
         self.runtime = self.home / "run"
         self.runtime.mkdir()
         sock = socket.socket(socket.AF_UNIX)
@@ -28,19 +24,12 @@ class ApplyTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.write_text(text)
             path.chmod(0o751)
-        for name, body in {
-            "id": "echo 1000",
-            "systemctl": 'echo "$@" >> "$HOME/calls"\n[ "$2" != "$FAIL" ]',
-        }.items():
-            stub = self.home / name
-            stub.write_text("#!/bin/sh\n" + body + "\n")
-            stub.chmod(0o700)
 
     def apply(self, *args, fail="", steam=""):
         return subprocess.run(
             ["bash", str(SCRIPT), *args], cwd=self.home, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=dict(HOME=str(self.home), PATH=f"{self.home}:{os.defpath}",
+            env=dict(self.env,
                      XDG_RUNTIME_DIR=str(self.runtime), WAYLAND_DISPLAY="wayland-1",
                      FAIL=fail, STEAM_DIR=str(steam)),
         )
@@ -48,12 +37,22 @@ class ApplyTests(unittest.TestCase):
     def test_default_preserves_stock_files_and_explains_manual_setup(self):
         before = [p.read_bytes() for p in (self.launcher, self.entry)]
         result = self.apply()
-        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("Snap setup incomplete", result.stdout)
+        self.assertIn("decision needed", result.stdout)
         self.assertEqual(before, [p.read_bytes() for p in (self.launcher, self.entry)])
         self.assertTrue((self.runtime / "snap.steam/wayland-1").is_socket())
         for word in ("Pending", "Launch Options", "SDL_VIDEO_DRIVER=wayland %command%",
                      "Remove only", "--patch-sniper", "--verify"):
             self.assertIn(word, result.stdout)
+
+    def test_default_recognizes_existing_bridge_not_just_a_marker(self):
+        self.assertEqual(self.apply("--patch-sniper").returncode, 0)
+        before = self.entry.read_bytes()
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(self.entry.read_bytes(), before)
+        self.entry.write_text("set -eu\n# WAYLAND_DISPLAY:-wayland-0\n")
+        self.assertEqual(self.apply().returncode, 2)
 
     def test_mixed_installs_require_selection_and_isolate_revert(self):
         native = self.home / ".local/share/Steam"
@@ -111,11 +110,11 @@ class ApplyTests(unittest.TestCase):
         config.parent.mkdir(parents=True)
         config.write_text('"apps" { "730" { "LaunchOptions" "SDL_VIDEO_DRIVER=wayland %command% -private" } }')
         before = config.stat().st_mtime_ns, config.read_bytes()
-        self.assertEqual(self.apply("--legacy").returncode, 0)
+        self.assertEqual(self.apply("--legacy").returncode, 2)
         update = b"# Valve update\nexport SDL_VIDEO_DRIVER=x11\n"
         self.launcher.write_bytes(update)
         result = self.apply()
-        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.returncode, 2, result.stdout)
         self.assertIn("already configured", result.stdout)
         self.assertNotIn("Pending manual setup", result.stdout)
         self.assertNotIn("-private", result.stdout)
@@ -132,10 +131,37 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(self.launcher.read_text(), "export SDL_VIDEO_DRIVER=wayland\n")
         self.assertEqual(backup.read_text(), "stale\n")
 
+    def test_update_during_generation_is_not_adopted_as_original(self):
+        self.stub("sed", f'''/usr/bin/sed "$@"
+if [ "$3" = "{self.launcher}" ]; then echo updated > "$3"; fi
+''')
+        result = self.apply("--legacy")
+        self.assertEqual(self.launcher.read_text(), "updated\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(Path(f"{self.launcher}.backup-before-wayland-fix").exists())
+
+    def test_runtime_mode_change_during_generation_stops_install(self):
+        self.stub("awk", f'''/usr/bin/awk "$@"
+if [ "$4" = "{self.entry}" ]; then chmod 700 "$4"; fi
+''')
+        result = self.apply("--patch-sniper")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.entry.stat().st_mode & 0o777, 0o700)
+        self.assertNotIn("WAYLAND_DISPLAY", self.entry.read_text())
+
+    def test_repair_started_after_preflight_blocks_replacement(self):
+        self.stub("cp", f'''/usr/bin/cp "$@"
+mkdir -p "{self.steam}/steamapps/downloading/730"
+''')
+        result = self.apply("--legacy", "--patch-sniper")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("x11", self.launcher.read_text())
+        self.assertNotIn("WAYLAND_DISPLAY", self.entry.read_text())
+
     def test_quoted_launcher(self):
         self.launcher.write_text('  export SDL_VIDEO_DRIVER="x11" # default\n')
         result = self.apply("--legacy")
-        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.returncode, 2, result.stdout)
         self.assertEqual(self.launcher.read_text(),
                          '  export SDL_VIDEO_DRIVER="wayland" # default\n')
         self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o751)

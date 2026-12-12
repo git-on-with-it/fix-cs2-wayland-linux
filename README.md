@@ -28,7 +28,11 @@ and access to `/proc`. Steam Snap setup also needs a systemd user manager.
    command with `STEAM_DIR=/path/to/Steam` pointing to the **client root**
    that lists the intended library. Setup needs one CS2 installation.
    On Snap it links the session socket into `snap.steam` and attempts to
-   enable `steam-snap-wayland.service` for login.
+   enable `steam-snap-wayland.service` for login. **Exit 2 means Snap setup
+   is incomplete:** there isn't one recognized patched sniper entry. To
+   follow December's approach, review the shared edit below and run
+   `./fix-cs2-wayland --patch-sniper` with Steam closed. Leaving sniper
+   stock is an experimental choice pending the comparison.
 3. Start Steam. Save your existing CS2 Launch Options. If empty, enter:
 
    ```text
@@ -72,7 +76,11 @@ and access to `/proc`. Steam Snap setup also needs a systemd user manager.
   `./fix-cs2-wayland --revert`. This also removes owned Snap resources.
   Restore requires an unchanged owned patch and verified backup. A conflict
   can leave a partial rollback: inspect each message and `--status`, keep
-  changed files, and use Steam verification for current stock files.
+   changed files, and use Steam verification for current stock files.
+   Patching and restoring require Linux `renameat2` exchange support on
+   the library filesystem. Keep any `.exchange-*` files for inspection:
+   they may contain a concurrent update. The tool checks Steam activity,
+   hashes and modes, but cannot lock out Steam or other writers.
   To switch from a verified legacy edit, revert first, then repeat default
   setup, including any needed Snap fallback.
 
@@ -89,10 +97,20 @@ and access to `/proc`. Steam Snap setup also needs a systemd user manager.
 - **Mouse still sticks:** test horizontal and vertical motion before and
   after Alt+Tab. For a monitored pair, leave Steam open, exit CS2 and run
   `./fix-cs2-wayland --test` in a terminal (Python 3.9+ with Linux pidfd
-  support). It requests two offline Dust II starts with temporary
+   support). It needs a recognized Steam client root (native, Snap or
+   Flatpak) with a single owner for the selected game library. It requests
+   two offline Dust II starts with temporary
   `-insecure +map de_dust2` arguments. Never save those in Launch Options.
   Stay in each run for at least 90 seconds, quit after the live check and
-  confirm each result separately. Monitoring continues through exit.
+   confirm each result separately. Enter `1` or `yes 1` for the first
+   round and `2` or `yes 2` for the second **only** after a normal,
+   intentional quit and free movement on both axes before and after Alt+Tab.
+   Typos repeat the prompt; `no` or EOF stops the pair. Steam usually owns
+   the game's exit status. The test rejects known abnormal exits and scans
+   new client console and game-process log lines for failure signs. Logs
+   can be incomplete, delayed or ambiguous; never confirm a crash or abort.
+   Memory checks run from launch request through exit, including startup.
+   If aborted before discovery, Steam may still start the game.
   The test reserves 3 GiB available memory and 25% of swap free (capped
   at 1 GiB; none on swapless hosts). These are abort thresholds, not game
   requirements. On abort check that CS2 closed; restart the pair after

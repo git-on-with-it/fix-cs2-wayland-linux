@@ -1,20 +1,23 @@
+import os
+import pty
+import select
 import subprocess
 import unittest
 
-import test_diagnostics
+from test_diagnostics import GameFixture
 
 
-class MouseTest(unittest.TestCase):
-    write = test_diagnostics.Diagnostics.write
-    profile = test_diagnostics.Diagnostics.profile
-
+class MouseTest(GameFixture, unittest.TestCase):
     def setUp(self):
-        test_diagnostics.Diagnostics.setUp(self)
-        test_diagnostics.Diagnostics.running(self)
+        super().setUp()
+        self.running()
+        self.native = self.home / ".steam/root"
+        self.native.parent.mkdir()
+        self.native.symlink_to(self.home)
         self.write("steamapps/appmanifest_730.acf", '"StateFlags" "4" "buildid" "1"')
         self.write(self.game / "csgo/maps/de_dust2.vpk", "")
         self.write("proc/meminfo", "MemAvailable: 8000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
-        self.write("pgrep", "#!/bin/sh\n[ -f active ] || exit 1\necho 425\n", 0o755)
+        self.stub("pgrep", "[ -f active ] || exit 1\necho 425")
         self.script.write_text(self.script.read_text().replace(
             "from pathlib import Path", "from pathlib import Path\n" + FIXTURES))
 
@@ -54,6 +57,22 @@ class MouseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.count("launch:"), 2)
 
+    def test_unknown_client_does_not_launch_native_by_default(self):
+        self.native.unlink()
+        self.assertNotIn("launch:", self.failed())
+
+    def test_external_library_uses_snap_client_and_shader_log(self):
+        self.native.unlink()
+        root = self.home / "snap/steam/common/.local/share/Steam"
+        self.write(root / "steamapps/libraryfolders.vdf", f'"path" "{self.home}"')
+        self.env["STEAM_DIR"] = str(root)
+        result = self.run_test("shader")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("client: /snap/bin/steam", result.stdout)
+        del self.env["STEAM_DIR"]
+        self.write("steam/steamapps/libraryfolders.vdf", f'"path" "{self.home}"')
+        self.assertNotIn("launch:", self.failed())
+
     def test_only_snap_exit_one_gets_grace(self):
         self.assertIn("exit status 1", self.failed("delayed"))
         self.snap()
@@ -90,6 +109,15 @@ class MouseTest(unittest.TestCase):
         self.assertNotIn("Traceback", result.stdout)
         return result.stdout
 
+    def test_pressure_while_discovering_game_or_waiting_on_wrapper(self):
+        for scenario in ("discover", "wrapper", "wrapper_game"):
+            with self.subTest(scenario=scenario):
+                self.write("proc/meminfo", "MemAvailable: 8000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+                output = self.failed(scenario)
+                self.assertIn("Low memory", output)
+                self.assertEqual(output.count("signal:"), int(scenario == "wrapper_game"))
+                self.assertNotIn("90 seconds reached", output)
+
     def test_pressure_after_verification_stops_only_owned_game(self):
         for scenario in ("ram", "swap"):
             with self.subTest(scenario=scenario):
@@ -109,8 +137,49 @@ class MouseTest(unittest.TestCase):
     def test_second_update_error_does_not_loop(self):
         self.assertEqual(self.failed("repeat").count("launch:"), 2)
 
-    def test_duplicate_vote_cannot_confirm_second_session(self):
-        self.assertEqual(self.failed("", "yes 1\nyes 1\n").count("Alt+Tab"), 2)
+    def test_known_bad_exit_after_verification_never_prompts(self):
+        for scenario in ("crash", "abort", "log_crash", "log_exit", "wrapper_failure"):
+            with self.subTest(scenario=scenario):
+                output = self.failed(scenario)
+                self.assertIn("90 seconds reached", output)
+                self.assertNotIn("Alt+Tab", output)
+
+    def test_round_digit_and_corrections_do_not_relaunch(self):
+        result = self.run_test("", "2\n\n1\nyes 1\nyes 2\n")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count("launch:"), 2)
+        self.assertIn("normal", result.stdout)
+        self.assertIn("intentionally", result.stdout)
+        self.assertIn("horizontal AND vertical", result.stdout)
+        self.assertIn("PASS", result.stdout)
+
+    def test_no_eof_and_duplicate_cannot_confirm(self):
+        for votes, launches in (("no\n1\n2\n", 1), ("", 1), ("yes 1\nyes 1\n", 2)):
+            self.assertEqual(self.failed("", votes).count("launch:"), launches)
+
+    def test_pasted_second_vote_is_flushed_from_terminal(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        self.env["SCENARIO"] = ""
+        with subprocess.Popen([self.script, "--test"], cwd=self.home, env=self.env,
+                              stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+            try:
+                output = b""
+                for number, response in ((1, b"1\n2\n"), (2, b"no\n")):
+                    prompt = f"yes {number} to confirm, no to stop: ".encode()
+                    while prompt not in output:
+                        self.assertTrue(select.select([proc.stdout], [], [], 3)[0], output)
+                        chunk = os.read(proc.stdout.fileno(), 4096)
+                        self.assertTrue(chunk, output)
+                        output += chunk
+                    os.write(master, response)
+                output += proc.communicate(timeout=3)[0]
+                self.assertNotIn(b"PASS", output)
+                self.assertIn(b"Round not confirmed", output)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
     def test_early_exit_or_failed_live_check_never_prompts(self):
         self.assertNotIn("Alt+Tab", self.failed("early"))
@@ -141,11 +210,15 @@ active = Path("active")
 clock = 0
 requests = 0
 manifest = Path("steamapps/appmanifest_730.acf")
-console = Path(os.environ["STEAM_DIR"]) / "logs/console_log.txt"
+console = Path(os.environ.get("STEAM_DIR", ".")) / "logs/console_log.txt"
 time.monotonic = lambda: clock
 def tick(seconds):
     global clock
     clock += seconds
+    if clock == 2 and scenario in ("wrapper", "discover", "wrapper_game"):
+        Path("proc/meminfo").write_text("MemAvailable: 1 kB\\nSwapTotal: 0 kB\\nSwapFree: 0 kB\\n")
+    if clock >= 4 and scenario in ("wrapper", "discover"):
+        sys.exit("missed pressure")
     if scenario == "settle" and clock == 98:
         manifest.write_text('"StateFlags" "4" "buildid" "1"')
     if scenario in ("delayed", "fatal", "unrelated") and clock == 4:
@@ -178,13 +251,27 @@ def poll(read, write, error, timeout):
         manifest.write_text('"StateFlags" "4" "buildid" "2"')
     if clock >= (89 if scenario == "early" else 115 if scenario == "shader" else 95):
         active.unlink(missing_ok=True)
+        if scenario in ("log_crash", "log_exit"):
+            console.parent.mkdir(exist_ok=True)
+            if scenario == "log_crash":
+                console.write_text("cs2[425]: Segmentation fault (core dumped)")
+            else:
+                console.with_name("gameprocess_log.txt").write_text("AppID 730, PID 425, exit code 134")
         if scenario in ("settle", "stuck"):
             manifest.write_text('"StateFlags" "68" "buildid" "1"')
         return read, [], []
     return [], [], []
 select.select = poll
-os.isatty = lambda fd: True
-termios.tcflush = lambda *args: None
+def waitid(*args):
+    if scenario in ("crash", "abort"):
+        import types
+        return types.SimpleNamespace(si_code=os.CLD_DUMPED if scenario == "crash" else os.CLD_EXITED,
+                                     si_status=11 if scenario == "crash" else 1)
+    raise ChildProcessError
+os.waitid = waitid
+if not os.isatty(3):
+    os.isatty = lambda fd: True
+    termios.tcflush = lambda *args: None
 def stop(fd, sig):
     print("signal:", fd, sig)
     active.unlink()
@@ -198,6 +285,7 @@ def run(args, **kw):
     if requests == 2 and scenario in ("update", "repeat") and clock < 2:
         sys.exit("premature retry")
     clock = 0
+    print("client:", args[0])
     print("launch:", *args[1:])
     if scenario == "repeat" or (scenario == "update" and requests == 1):
         Path("logs").mkdir(exist_ok=True)
@@ -205,6 +293,8 @@ def run(args, **kw):
             print("GameAction [AppID 730,] LaunchApp failed with AppError_19 ", file=log)
         return subprocess.CompletedProcess(args, 0)
     active.touch()
+    if scenario in ("wrapper", "discover"):
+        active.unlink()
     if requests == 2 and scenario == "sdl":
         next(Path("steamapps").rglob("libSDL3.so.0")).write_text("new")
     if requests == 2 and scenario == "sniper":
@@ -220,4 +310,13 @@ def run(args, **kw):
         return result
     return subprocess.CompletedProcess(args, 0)
 subprocess.run = run
+real_popen = subprocess.Popen
+def popen(args, **kw):
+    if args[0] in ("pgrep", "ss"):
+        return real_popen(args, **kw)
+    process = run(args, **kw)
+    process.poll = lambda: (2 if scenario == "wrapper_failure" and clock >= 95 else
+                            None if scenario in ("wrapper", "wrapper_game") else process.returncode)
+    return process
+subprocess.Popen = popen
 """

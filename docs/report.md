@@ -12,7 +12,9 @@ Alt+Tab. Average FPS alone cannot establish latency or frame pacing.
 
 The command only prints Markdown. It does not upload data or edit game files.
 Live evidence needs one accessible game process; a successful export does not
-mean Wayland was verified. Packaging is inferred from standard library paths.
+mean Wayland was verified. With CS2 closed, one unambiguous installation can
+still supply its manifest build and packaging from the owning client root.
+Use `STEAM_DIR=/path/to/Steam` to select that client, not an external library.
 GPU IDs list visible PCI vendor and device models, not necessarily the GPU in use.
 
 ## Example (synthetic)
@@ -22,15 +24,18 @@ GPU IDs list visible PCI vendor and device models, not necessarily the GPU in us
 
 ## Observed
 
-- CS2 build: 27215354
+- Installed CS2 build: 27215354
+- Steam packaging: Snap
+- GPU PCI IDs: 1002:73bf
+- Session: wayland
+
+## Live evidence
+
 - Requested SDL driver: wayland
 - Wayland compositor: connected
 - Mapped SDL: bundled
 - SDL SHA-256: 7445af86375cdfd80145e9a7914cea3db23b92e5ac0fdfee657fb9d3c6c7c61b
 - Native Wayland verified: yes
-- Steam packaging: Snap
-- GPU PCI IDs: 1002:73bf
-- Session: wayland
 
 ## User-reported
 
