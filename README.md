@@ -10,6 +10,11 @@ helps Steam Snap reach the Wayland socket and verifies the running game.
 
 **v1.2.0-rc.1** · [Setup](#setup) · [Mouse test](#mouse-test) · [Troubleshooting](#troubleshooting) · [Rollback](#migration-and-rollback)
 
+**Using v1.1.0?** After a Steam update, avoid running the old `--revert`:
+it can overwrite newer files. The old patcher could also report success
+while leaving X11 selected. [Both fixes are in v1.2.0-rc.1](CHANGELOG.md#known-issues-in-v110).
+Read [Migration and rollback](#migration-and-rollback) before upgrading.
+
 > **Steam Snap:** Two earlier sessions worked with a patched Steam runtime.
 > Whether the socket bridge alone is enough is [still under test](docs/sniper-comparison.md).
 > See [validation results](docs/validation.md) for the systems tested.
@@ -17,8 +22,7 @@ helps Steam Snap reach the Wayland socket and verifies the running game.
 ## Setup
 
 Use your regular desktop account in a Wayland session. Run the commands
-below from the repository directory, without `sudo`. Upgrading from v1.1.0?
-Read [Migration and rollback](#migration-and-rollback) first.
+below from the repository directory, without `sudo`.
 
 ### 1. Check your installation
 
