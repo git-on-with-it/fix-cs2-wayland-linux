@@ -119,7 +119,7 @@ discover_steam_libraries() {
     local -A seen=()
     local r real vdf lib
     for r in "$@"; do
-        [ -n "$r" ] && [ -d "$r" ] || continue
+        [[ -d "$r" ]] || continue
         real="$(readlink -f "$r" 2>/dev/null || printf '%s' "$r")"
         [[ ! ${seen[$real]+yes} ]] || continue
         seen[$real]=1
@@ -129,7 +129,7 @@ discover_steam_libraries() {
         [ -f "$vdf" ] || vdf="$real/steamapps/libraryfolders.vdf"
         if [ -f "$vdf" ]; then
             while IFS= read -r lib; do
-                [ -n "$lib" ] && [ -d "$lib" ] || continue
+                [[ -d "$lib" ]] || continue
                 real="$(readlink -f "$lib" 2>/dev/null || printf '%s' "$lib")"
                 [[ ! ${seen[$real]+yes} ]] || continue
                 seen[$real]=1
@@ -754,7 +754,7 @@ patch_slr_entry() (
 
 install_snap_wayland_bridge() (
     local link="$SNAP_RUNTIME_DIR/$WAYLAND_SOCK" tmp="" step="locate systemctl"
-    mkdir -p -m 700 "$SNAP_RUNTIME_DIR"
+    (umask 077; mkdir -p -- "$SNAP_RUNTIME_DIR")
     ensure_owned_link "$link" "../$WAYLAND_SOCK"
     trap '
         if (( $? != 0 )); then

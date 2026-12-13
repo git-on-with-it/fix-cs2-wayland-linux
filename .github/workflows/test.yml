@@ -1,14 +1,74 @@
 name: Test
 
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [master]
+    tags: ['v*']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
 
 jobs:
   fixtures:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            python: '3.9'
+          - os: ubuntu-24.04
+            python: '3.14'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
       - run: bash -n fix-cs2-wayland
+      - run: shellcheck fix-cs2-wayland .github/package-release.sh
       - run: python3 -m unittest discover -s tests
+      - name: Check release packaging
+        run: |
+          tag=$(./fix-cs2-wayland --version | cut -d' ' -f2)
+          bash .github/package-release.sh "$tag"
+          if bash .github/package-release.sh v999.999.999; then exit 1; fi
+
+  checks:
+    name: Required checks
+    needs: fixtures
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test '${{ needs.fixtures.result }}' = success
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate tagged master commit and build checksums
+        run: |
+          git merge-base --is-ancestor HEAD origin/master
+          bash .github/package-release.sh "$GITHUB_REF_NAME"
+      - name: Publish tagged files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ $GITHUB_REF_NAME == *-rc.* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            "${flags[@]}" fix-cs2-wayland LICENSE SHA256SUMS

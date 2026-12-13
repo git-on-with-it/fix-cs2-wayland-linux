@@ -1,5 +1,9 @@
 # fix-cs2-wayland
 
+[![Tests](https://github.com/git-on-with-it/fix-cs2-wayland-linux/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/git-on-with-it/fix-cs2-wayland-linux/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/git-on-with-it/fix-cs2-wayland-linux?include_prereleases)](https://github.com/git-on-with-it/fix-cs2-wayland-linux/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 If you can barely turn your camera in Counter-Strike 2 on Linux, try running
 CS2 directly on Wayland instead of XWayland. This tool checks your setup,
 helps Steam Snap reach the Wayland socket and verifies the running game.
@@ -156,7 +160,7 @@ filesystem support for Linux `renameat2` exchange.
 
 [Valve issue #4354](https://github.com/ValveSoftware/csgo-osx-linux/issues/4354) ·
 [SDL issue #16163](https://github.com/libsdl-org/SDL/issues/16163) ·
-[MIT license](LICENSE)
+[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 <details>
 <summary>See the original mouse problem</summary>

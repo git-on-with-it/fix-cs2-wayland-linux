@@ -1,4 +1,5 @@
 from pathlib import Path
+import sys
 import tempfile
 
 
@@ -11,7 +12,7 @@ class Sandbox:
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         self.env = dict(HOME=tmp.name, XDG_RUNTIME_DIR=tmp.name,
-                        PATH=f"{tmp.name}:/usr/bin:/bin")
+                        PATH=f"{tmp.name}:{Path(sys.executable).parent}:/usr/bin:/bin")
         self.stub("id", "echo 1000")
         self.stub("systemctl", 'echo "$@" >> "$HOME/calls"\n[ "$2" != "$FAIL" ]')
 
