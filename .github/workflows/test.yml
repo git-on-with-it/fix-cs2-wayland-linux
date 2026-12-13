@@ -1,0 +1,14 @@
+name: Test
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n fix-cs2-wayland
+      - run: python3 -m unittest discover -s tests
