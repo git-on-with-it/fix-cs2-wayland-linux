@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest an improvement to setup, verification or testing.
+labels: [enhancement]
+body:
+  - type: textarea
+    attributes:
+      label: What problem are you trying to solve?
+      description: Describe your setup and what you currently have to do.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Desired result
+      description: What should the tool do, and how could we verify it?
+    validations:
+      required: true

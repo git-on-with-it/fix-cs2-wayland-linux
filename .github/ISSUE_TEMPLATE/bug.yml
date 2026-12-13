@@ -1,0 +1,20 @@
+name: Bug report
+description: Report a startup, mouse, setup or rollback problem.
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: Include steps to reproduce, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Environment
+      description: Distribution, desktop, Wayland or X11, GPU and driver, Steam package and tool version.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Diagnostics
+      description: Paste reviewed output of `./fix-cs2-wayland --report` if available. Omit account details, paths and raw logs.

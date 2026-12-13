@@ -754,7 +754,7 @@ patch_slr_entry() (
 
 install_snap_wayland_bridge() (
     local link="$SNAP_RUNTIME_DIR/$WAYLAND_SOCK" tmp="" step="locate systemctl"
-    mkdir -p -m 700 "$SNAP_RUNTIME_DIR"
+    (umask 077; mkdir -p -- "$SNAP_RUNTIME_DIR")
     ensure_owned_link "$link" "../$WAYLAND_SOCK"
     trap '
         if (( $? != 0 )); then

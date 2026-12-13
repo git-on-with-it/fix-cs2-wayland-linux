@@ -1,0 +1,19 @@
+name: Compatibility report
+description: Share a working or failing Linux configuration.
+body:
+  - type: input
+    attributes:
+      label: System
+      description: Distribution, desktop, compositor, GPU, driver and Steam package.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Setup and result
+      description: Include tool version, stock or patched sniper, number of launches and mouse movement before and after Alt+Tab.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Live report
+      description: Run `./fix-cs2-wayland --report` while CS2 is running. Review before sharing. Omit personal data and raw logs.
