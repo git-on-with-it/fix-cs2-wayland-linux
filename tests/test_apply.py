@@ -37,13 +37,12 @@ class ApplyTests(Sandbox, unittest.TestCase):
     def test_default_preserves_stock_files_and_explains_manual_setup(self):
         before = [p.read_bytes() for p in (self.launcher, self.entry)]
         result = self.apply()
-        self.assertEqual(result.returncode, 2, result.stdout)
-        self.assertIn("Snap setup incomplete", result.stdout)
-        self.assertIn("decision needed", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("Snap setup incomplete", result.stdout)
         self.assertEqual(before, [p.read_bytes() for p in (self.launcher, self.entry)])
         self.assertTrue((self.runtime / "snap.steam/wayland-1").is_socket())
         for word in ("Pending", "Launch Options", "SDL_VIDEO_DRIVER=wayland %command%",
-                     "Remove only", "--patch-sniper", "--verify"):
+                     "Remove only", "--verify"):
             self.assertIn(word, result.stdout)
 
     def test_default_recognizes_existing_bridge_not_just_a_marker(self):
@@ -52,7 +51,10 @@ class ApplyTests(Sandbox, unittest.TestCase):
         self.assertEqual(self.apply().returncode, 0)
         self.assertEqual(self.entry.read_bytes(), before)
         self.entry.write_text("set -eu\n# WAYLAND_DISPLAY:-wayland-0\n")
-        self.assertEqual(self.apply().returncode, 2)
+        status = self.apply("--status")
+        self.assertEqual(status.returncode, 0, status.stdout)
+        self.assertIn("unrecognized bridge", status.stdout)
+        self.assertNotEqual(self.apply("--patch-sniper").returncode, 0)
 
     def test_mixed_installs_require_selection_and_isolate_revert(self):
         native = self.home / ".local/share/Steam"
@@ -110,11 +112,11 @@ class ApplyTests(Sandbox, unittest.TestCase):
         config.parent.mkdir(parents=True)
         config.write_text('"apps" { "730" { "LaunchOptions" "SDL_VIDEO_DRIVER=wayland %command% -private" } }')
         before = config.stat().st_mtime_ns, config.read_bytes()
-        self.assertEqual(self.apply("--legacy").returncode, 2)
+        self.assertEqual(self.apply("--legacy").returncode, 0)
         update = b"# Valve update\nexport SDL_VIDEO_DRIVER=x11\n"
         self.launcher.write_bytes(update)
         result = self.apply()
-        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("already configured", result.stdout)
         self.assertNotIn("Pending manual setup", result.stdout)
         self.assertNotIn("-private", result.stdout)
@@ -161,7 +163,7 @@ mkdir -p "{self.steam}/steamapps/downloading/730"
     def test_quoted_launcher(self):
         self.launcher.write_text('  export SDL_VIDEO_DRIVER="x11" # default\n')
         result = self.apply("--legacy")
-        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.launcher.read_text(),
                          '  export SDL_VIDEO_DRIVER="wayland" # default\n')
         self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o751)

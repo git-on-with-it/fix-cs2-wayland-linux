@@ -5,9 +5,8 @@
 # manually: SDL_VIDEO_DRIVER=wayland %command%
 # Reuse an existing %command%; keep game flags after it. To undo, remove
 # only your additions. --revert does not change Launch Options.
-# December's Steam Snap sessions used patched sniper; bridge alone unconfirmed.
-# Snap setup exits 2 if the runtime decision is pending. To opt in to the
-# baseline approach, close Steam and rerun setup with --patch-sniper.
+# On Steam Snap, setup links the Wayland socket into snap.steam and enables
+# a user service for login; --patch-sniper remains an optional fallback.
 #
 # Run as your normal user. Finish Steam updates and repairs before changes.
 # Requires Bash, coreutils, awk, grep, sed, cmp and Python 3; Snap uses user systemd.
@@ -33,7 +32,7 @@
 
 set -euo pipefail
 
-VERSION="1.2.0-rc.1"
+VERSION="1.2.0"
 
 ACTION=""
 FORCE=0
@@ -1093,7 +1092,6 @@ case "$ACTION" in
         fi
         trap 'if (( $? != 0 )); then echo "Setup incomplete; check the error above and retry with the same options." >&2; fi' EXIT
         if (( SELECTED_SNAP )); then
-            echo "The tested Snap setup also used a shared runtime patch (--patch-sniper). Bridge alone is unconfirmed pending A/B testing."
             install_snap_wayland_bridge
             if (( PATCH_SNIPER )); then
                 patch_slr_entry "${SLR_ENTRIES[0]}"
@@ -1104,11 +1102,5 @@ case "$ACTION" in
             echo "Legacy launcher mode. Launch CS2 and run fix-cs2-wayland --verify."
         fi
         show_status
-        if (( SELECTED_SNAP )) && { (( ${#SLR_ENTRIES[@]} != 1 )) || ! known_bridge "${SLR_ENTRIES[0]}"; }; then
-            trap - EXIT
-            echo "Snap setup incomplete: runtime decision needed. No unique recognized sniper bridge." >&2
-            echo "For the December approach, close Steam and rerun setup with --patch-sniper. Bridge-only remains experimental." >&2
-            exit 2
-        fi
         ;;
 esac
