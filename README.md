@@ -8,16 +8,12 @@ If you can barely turn your camera in Counter-Strike 2 on Linux, try running
 CS2 directly on Wayland instead of XWayland. This tool checks your setup,
 helps Steam Snap reach the Wayland socket and verifies the running game.
 
-**v1.2.0-rc.1** · [Setup](#setup) · [Mouse test](#mouse-test) · [Troubleshooting](#troubleshooting) · [Rollback](#migration-and-rollback)
+**v1.2.0** · [Setup](#setup) · [Mouse test](#mouse-test) · [Troubleshooting](#troubleshooting) · [Rollback](#migration-and-rollback)
 
 **Using v1.1.0?** After a Steam update, avoid running the old `--revert`:
 it can overwrite newer files. The old patcher could also report success
-while leaving X11 selected. [Both fixes are in v1.2.0-rc.1](CHANGELOG.md#known-issues-in-v110).
+while leaving X11 selected. [Both fixes are in v1.2.0](CHANGELOG.md#known-issues-in-v110).
 Read [Migration and rollback](#migration-and-rollback) before upgrading.
-
-> **Steam Snap:** Two earlier sessions worked with a patched Steam runtime.
-> Whether the socket bridge alone is enough is [still under test](docs/sniper-comparison.md).
-> See [validation results](docs/validation.md) for the systems tested.
 
 ## Setup
 
@@ -37,13 +33,10 @@ By default, the script leaves `cs2.sh`, the shared Steam runtime and your
 Steam profile untouched. **You set the launch option in step 2.**
 
 **Steam Snap only:** Setup links the Wayland socket into `snap.steam` and
-tries to recreate the link at login. Exit code `2` means the runtime choice
-is still open. To use the previously tested fallback, keep Steam closed and
-run the following command. It edits **sniper**, a runtime shared with other games.
-
-```sh
-./fix-cs2-wayland --patch-sniper
-```
+enables `steam-snap-wayland.service` to recreate the link at login. Both
+`cs2.sh` and `SteamLinuxRuntime_sniper` stay untouched ([comparison results](docs/sniper-comparison.md)).
+If your system cannot run user systemd services before Steam starts,
+`./fix-cs2-wayland --patch-sniper` remains available as an optional fallback.
 
 ### 2. Set the CS2 launch option
 
@@ -140,11 +133,13 @@ question. Both rounds must pass on the same setup.
 
 ## Migration and rollback
 
-**Upgrading from v1.1.0:** If you edited `cs2.sh`, use Steam's CS2 file
-verification to restore the current launcher. Review older Snap services,
-links and runtime edits separately. Keep a working sniper setup while the
-comparison is open. Never copy an old `.backup-before-wayland-fix` over
-a newer Steam file.
+**Upgrading from v1.1.0:** If you edited `cs2.sh` or `SteamLinuxRuntime_sniper`,
+use Steam's file verification to restore the current stock files, review old
+Snap links/services, and run default setup. Never copy an old
+`.backup-before-wayland-fix` over a newer Steam file. See
+[validation results](docs/validation.md) for tested systems and open
+[compatibility reports](https://github.com/git-on-with-it/fix-cs2-wayland-linux/issues/new?template=compatibility.yml)
+(including NVIDIA, KDE Plasma, Flatpak, native Steam and PS5-Linux).
 
 **Undo this setup:** Restore the CS2 Launch Options you saved in step 2.
 Then close CS2 and Steam and run:

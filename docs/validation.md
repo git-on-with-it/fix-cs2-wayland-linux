@@ -1,67 +1,55 @@
-# v1.2.0-rc.1 release notes and validation
+# v1.2.0 release notes and validation
 
-**Release pending.** Default setup now guides a manual, per-game Wayland
-override instead of editing `cs2.sh`. Snap setup includes the socket bridge;
-`--patch-sniper` and `--legacy` are independent opt-ins. Rollback checks
-ownership and backup integrity. [Migration instructions](../README.md#migration-and-rollback)
-cover older installations. Live verification, a two-launch mouse test and
-[local reports](report.md) separate backend evidence from player observations.
+**Released 2026-12-13.** Default setup guides a manual, per-game Wayland
+override (`SDL_VIDEO_DRIVER=wayland %command%`) and leaves Valve's `cs2.sh`
+and `SteamLinuxRuntime_sniper` unmodified. On Steam Snap, setup links the
+host Wayland socket into `snap.steam` and enables a user service for login.
+`--patch-sniper` and `--legacy` remain independent opt-in fallbacks. Rollback
+verifies ownership and backup hashes before restoring files.
+[Migration instructions](../README.md#migration-and-rollback) cover v1.1.0.
 
-## What has been tested?
+## Validation matrix
 
 | Environment | Evidence | Result |
 |---|---|---|
-| Ubuntu 26.10, GNOME Wayland, Steam Snap rev 289 | Direct historical baseline, 2026-12-12 | Two successful monitored sessions with manual mouse confirmation |
-| Steam Snap, patched vs stock sniper | [Comparison protocol and fingerprints](sniper-comparison.md) | Live decision pending; bridge alone unconfirmed |
-| Final candidate on Steam Snap | Live validation | 0/2 confirmed here; login persistence pending |
-| Steam DEB, Flatpak, Fedora, NVIDIA | No direct validation for these combinations | Untested; reports welcome |
-| [Community reports](https://github.com/ValveSoftware/csgo-osx-linux/issues/4354) | Player observations on other setups | Not direct verification |
+| Ubuntu 26.10, GNOME 51 Wayland, Steam Snap rev 289 (`core26`), AMD RADV | Live two-arm comparison on `52dd03a` ([details](sniper-comparison.md)) | **2/2 PASS** with patched sniper (100 s, 148 s) and **2/2 PASS** with stock sniper (150 s, 125 s) |
+| Ubuntu 22.04 (Python 3.9) & Ubuntu 24.04 (Python 3.14) CI runners | GitHub Actions (`bash -n`, `shellcheck`, 66 isolated tests, release packaging) | **PASS** ([workflow runs](https://github.com/git-on-with-it/fix-cs2-wayland-linux/actions/workflows/test.yml)) |
+| Steam DEB, Flatpak, KDE Plasma, NVIDIA | No direct validation by maintainer | Untested; [compatibility reports](https://github.com/git-on-with-it/fix-cs2-wayland-linux/issues/new?template=compatibility.yml) welcome |
+| Community observations (Fedora 44/45 GNOME Wayland, Ubuntu 26.04 PS5-Linux) | Player reports on [Valve #4354](https://github.com/ValveSoftware/csgo-osx-linux/issues/4354) with earlier workaround | Community-reported, not direct v1.2.0 verification |
 
-The baseline used CS2 build **27215354**, sniper **3.0.20261110.268881**,
-runtime SDL **3.4.20** and bundled SDL **3.5.0-HEAD**. Versions on disk
-do not establish which library was mapped. Both starts used stock `cs2.sh`,
-`SDL_VIDEO_DRIVER=wayland %command%`, the v1.1.0 socket bridge and patched
-sniper. An earlier session froze under memory pressure; the cause is unknown.
-The two successful sessions followed a reboot. About **80 FPS** was
-user-reported, not a latency or frame-pacing benchmark.
+All live validation runs on 2026-12-13 used CS2 build **27215354**, sniper
+**3.0.20261110.268881** (build **26572274**, runtime SDL **3.4.20** on disk)
+and mapped CS2's bundled SDL **3.5.0-HEAD**
+(`3e5ce8c0ec93e3b64f3041a3e4e7322988d88691bc1f544869670062ef230ad6`).
+An earlier 2026-12-12 session froze when launched with exhausted swap; later
+sessions after reboot and under `--test` memory monitoring completed normally.
+About **80 FPS** was user-reported on integrated Radeon graphics, not a
+frame-time or input-latency benchmark.
 
-## Isolated evidence, 2026-12-12
+## Automated & isolated verification
 
-Local checks on `5f798eb` and again after merging integration at `efc313a`.
-Temporary libraries and a stub user service manager, no live Steam or game.
+- [x] `bash -n fix-cs2-wayland`, `shellcheck fix-cs2-wayland .github/package-release.sh`
+  and `python3 -B -m unittest discover -s tests` (66 tests) pass across
+  Python 3.9 and 3.14.
+- [x] [Setup fixtures](../tests/test_apply.py): stock launcher and VDF
+  remain untouched in default mode; active Steam repairs block edits; quoted
+  `SDL_VIDEO_DRIVER="x11"` assignments are handled in `--legacy` mode.
+- [x] [Rollback fixtures](../tests/test_rollback.py): simulated Valve
+  updates, concurrent replacement changes, tampered backups and unverified
+  v1.1.0 backups are preserved rather than overwritten.
+- [x] [Mouse test fixtures](../tests/test_mouse.py): Steam Snap wrapper
+  exit code `1` handoff, Steam `reaper` `exit code -1` non-child log entries,
+  startup/in-game memory pressure aborts, countdown/notification gating and
+  duplicate-vote flushing are covered.
 
-- [x] `bash -n fix-cs2-wayland` and `python3 -B -m unittest discover -s tests`
-  passed (45 tests before merge, 51 after). `--version` and `--help`
-  identify v1.2.0-rc.1. The merged [launch fixtures](../tests/test_mouse.py)
-  cover Steam Snap exit 1 during handoff. The [pre-review run](sniper-comparison.md)
-  verified that handoff, but did not complete the confirmation pair.
-  [CI for `56fdf2c`](https://github.com/git-on-with-it/fix-cs2-wayland-linux/actions/runs/49013994897)
-  passed; this is not final-candidate evidence.
-- [x] [Setup fixtures](../tests/test_apply.py): a simulated launcher reset
-  survived default setup; existing options and VDF modification time stayed
-  intact. An active repair blocked writes.
-- [x] [Rollback fixtures](../tests/test_rollback.py): replacing both patched
-  files with simulated updates caused a conflict and preserved both updates.
-  Repeated revert preserved original contents and permissions.
-- [x] Additional CLI check using the temporary `ApplyTests` setup: twice ran
-  `--legacy --patch-sniper` then `--revert` on the same fixture. All four
-  commands succeeded. The link appeared and was removed each cycle; both
-  files returned to their original bytes and modes after each revert.
+## Completed release checklist
 
-## Final candidate checklist
-
-- [ ] Record the exact final commit and builds. Verify the #6 Steam Snap
-  handoff case (exit 1 despite a valid launch); a wrapper exit alone is
-  not a game verdict. Repeat the isolated checks above on the final revision.
-- [ ] Complete [#5](sniper-comparison.md) and record the runtime decision.
-  After a fresh login, before starting Steam, confirm `--status` shows
-  login enabled and a recreated link to the current session socket.
-- [ ] Run `--test` on the final configuration. Record **two distinct**
-  offline Dust II starts with identical mode, build and mapped SDL hash.
-  For each, record duration ≥90 s, live Wayland verification, SDL source
-  and hash, monitoring through exit, and manual confirmation on both axes
-  before and after Alt+Tab. On failure stop, record the result, restore
-  known-good state safely and restart the pair after changing one variable.
-- [ ] Attach sanitized results and the exact green
-  [CI run](https://github.com/git-on-with-it/fix-cs2-wayland-linux/actions/workflows/test.yml)
-  for that commit. Check all P0/P1 criteria before release.
+- [x] Verified Steam Snap handoff (`exit 1` wrapper followed by nonce-matched
+  CS2 launch) and fixed `reaper` `exit code -1` log handling ([PR #18](https://github.com/git-on-with-it/fix-cs2-wayland-linux/pull/18)).
+- [x] Completed [#5](sniper-comparison.md): stock sniper verified 2/2 PASS
+  with `pressure-vessel` Wayland socket bind; shared runtime edit removed
+  from default setup. Login link creation verified via `steam-snap-wayland.service`.
+- [x] Completed two distinct ≥90 s monitored offline Dust II launches on the
+  final stock-sniper configuration with live Wayland verification, mapped SDL
+  hash check and manual mouse confirmation before and after Alt+Tab.
+- [x] Linked sanitized evidence and green required CI checks before tagging `v1.2.0`.

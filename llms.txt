@@ -1,27 +1,28 @@
-# fix-cs2-wayland v1.2.0-rc.1
+# fix-cs2-wayland v1.2.0
 
-> Linux CS2 native Wayland workaround. Candidate validation pending. MIT.
+> Linux CS2 native Wayland setup, live verification and mouse test. MIT.
 
 - [Setup and troubleshooting](README.md): run as the desktop user, no sudo.
-  Default setup preserves cs2.sh and sniper; Snap gets a socket bridge and
-  user service. Manually set CS2 Launch Options to
-  `SDL_VIDEO_DRIVER=wayland %command%` if empty. Reuse the placeholder and
-  preserve other flags. `--legacy` opts into launcher edits.
-- [Snap comparison](docs/sniper-comparison.md): `--patch-sniper` is a
-  separate shared runtime fallback. The two December baseline sessions
-  used patched sniper; bridge alone is unconfirmed. Snap setup exits 2
-  for a pending runtime decision; opt in with Steam closed.
+  Default setup preserves both `cs2.sh` and `SteamLinuxRuntime_sniper`.
+  On Steam Snap it creates the Wayland socket link in `snap.steam` and
+  enables `steam-snap-wayland.service` for login. Manually set CS2 Launch
+  Options to `SDL_VIDEO_DRIVER=wayland %command%` if empty, reusing any
+  existing `%command%` and keeping game flags after it.
+- [Snap runtime comparison](docs/sniper-comparison.md): stock sniper passed
+  `2/2` monitored Dust II sessions on Steam Snap rev 289 (`core26`) with
+  `pressure-vessel` binding the Wayland socket. `--patch-sniper` and
+  `--legacy` remain explicit opt-in fallbacks.
 - [CLI](fix-cs2-wayland): `--status` separates launcher default, override,
-  socket, link and login enablement. Check these on launch failure.
-  `--verify` needs a running game; unknown is not a pass. `--test` requests
-  two offline Dust II sessions. Confirm `1`, then `2` only after a normal
-  intentional quit and free movement on both axes before and after Alt+Tab.
-  Exit status may be unavailable; reject crashes with `no`.
-- Migration from v1.1.0: use Steam verification for a current launcher,
-  review old Snap resources and repeat default setup. Never restore an
-  unverified backup. `--revert` only undoes verified owned changes.
-  Remove only your additions to Launch Options manually.
-- [Validation matrix](docs/validation.md): distinguish historical sessions,
-  isolated fixtures and pending live gates. DEB, Flatpak, Fedora and NVIDIA
-  are unverified. [Community post](community-post.md) and
-  [local --report example](docs/report.md) are not candidate evidence.
+  socket, link and login enablement. `--verify` checks a running CS2
+  process for requested driver, live compositor connection and mapped SDL
+  SHA-256. `--test` runs two monitored 90-second offline Dust II rounds
+  with countdown and manual confirmation (`1`, then `2`). `--report` prints
+  allowlisted Markdown diagnostics without personal paths.
+- Migration from v1.1.0: use Steam verification for current stock files,
+  review old Snap resources and run default setup. Never restore an
+  unverified backup over a Steam update. `--revert` only undoes verified
+  owned changes.
+- [Validation matrix](docs/validation.md): verified on Ubuntu 26.10 GNOME
+  Wayland + Steam Snap rev 289 (AMD RADV) and 66 automated CI tests on
+  Ubuntu 22.04 (Python 3.9) and 24.04 (Python 3.14). DEB, Flatpak, KDE,
+  NVIDIA and PS5-Linux reports are welcome.
