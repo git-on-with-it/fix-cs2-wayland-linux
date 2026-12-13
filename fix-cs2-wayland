@@ -458,10 +458,11 @@ def check_exit_logs(logs, pid):
                 stream.seek(offset)
             for line in stream:
                 text = line.decode(errors="replace").lower()
+                # Steam logs exit code -1 for non-child processes reaped by reaper.
                 if (re.search(rf"\b(?:cs2|appid[ :=]+730|{pid})\b", text)
                         and re.search(r"segmentation fault|segfault|core dumped|crash(?:ed)?\b|"
                                       r"abort(?:ed)?\b|killed|fatal error|sig(?:segv|abrt|kill|term)|"
-                                      r"(?:exit(?:ed)?(?: with)?(?: code| status)?|signal)[ :=]+-?[1-9]", text)):
+                                      r"(?:exit(?:ed)?(?: with)?(?: code| status)?|signal)[ :=]+[1-9]", text)):
                     sys.exit("Steam log indicates a possible CS2 crash or abort; restart --test.")
 
 

@@ -292,12 +292,15 @@ def poll(read, write, error, timeout):
         manifest.write_text('"StateFlags" "4" "buildid" "2"')
     if clock >= (82 if scenario == "early" else 115 if scenario == "shader" else 95):
         active.unlink(missing_ok=True)
-        if scenario in ("log_crash", "log_exit"):
-            console.parent.mkdir(exist_ok=True)
-            if scenario == "log_crash":
-                console.write_text("cs2[425]: Segmentation fault (core dumped)")
-            else:
-                console.with_name("gameprocess_log.txt").write_text("AppID 730, PID 425, exit code 134")
+        console.parent.mkdir(exist_ok=True)
+        if scenario == "log_crash":
+            console.write_text("cs2[425]: Segmentation fault (core dumped)")
+        elif scenario == "log_exit":
+            console.with_name("gameprocess_log.txt").write_text("AppID 730, PID 425, exit code 134")
+        else:
+            with console.with_name("gameprocess_log.txt").open("a") as log:
+                print("AppID 730 no longer tracking PID 425, exit code -1", file=log)
+                print("AppID 730 no longer tracking PID 400, exit code 0", file=log)
         if scenario in ("settle", "stuck"):
             manifest.write_text('"StateFlags" "68" "buildid" "1"')
         return read, [], []
